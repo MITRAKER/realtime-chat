@@ -13,6 +13,9 @@ for WebSockets, PostgreSQL, Redis and concurrent programming.
 Each step is a pull request, and [LEARNING.md](LEARNING.md) explains how and why
 each piece was built.
 
+[Watch the walkthrough](docs/realtime-chat-walkthrough.mp4) for a room
+conversation and a live private exchange between two synthetic accounts.
+
 ## Status
 
 | Step | What | Status |
@@ -20,17 +23,19 @@ each piece was built.
 | 1 | WebSocket hub, rooms, message history, concurrency tests | done |
 | 2 | Accounts (bcrypt), JWT login, WebSocket auth, PostgreSQL history with paging | done |
 | 3 | Professional repo: CI/CD, linters, security scans, fuzzing, NASA/JPL coding rules, releases | done |
-| 4 | React + TypeScript frontend, direct messages | next |
+| 4 | React + TypeScript frontend, direct messages | done |
 | 5 | Several servers kept in sync with Redis pub/sub, presence, typing indicators, rate limits | planned |
 | 6 | Load testing with k6, Docker Compose deployment, architecture write-up | planned |
 
 ## Run it
 
-You need [Go 1.26+](https://go.dev/dl/). Docker is optional.
+You need [Go 1.26+](https://go.dev/dl/) and [Node.js 24](https://nodejs.org/) to build from source. Docker is optional.
 
 **Quick start, no database** (everything is kept in memory and lost on restart):
 
 ```sh
+npm --prefix web ci
+npm --prefix web run build
 go run ./cmd/server
 ```
 
@@ -41,11 +46,15 @@ docker compose up -d                 # starts PostgreSQL on localhost:5432
 cp .env.example .env                 # then put a secret in JWT_SECRET:
 #   JWT_SECRET=$(openssl rand -hex 32)
 set -a; source .env; set +a
-go run ./cmd/server
+make run                            # builds the frontend and starts Go
 ```
 
-Open http://localhost:8080 in two browser windows, sign up as two different
-people, join the same room and chat.
+Open `http://localhost:8080` in two browser windows and create two accounts.
+Both start in `#general`. To open a private conversation, enter the other
+account's username under **Direct messages**. The recipient can open a thread
+from the sidebar when a private message arrives. To see earlier conversations
+after signing in again, open the other person's username. Account sessions
+live in browser memory, so reloading the page requires signing in again.
 
 **With Docker** (the same small image that releases publish):
 
@@ -90,8 +99,18 @@ image `ghcr.io/mitraker/realtime-chat`.
 -> {"type":"history","room":"general","before":7}   older page
 -> {"type":"leave","room":"general"}
 <- {"type":"system",...}   someone joined or left
+-> {"type":"direct_send","peer":"bob","text":"free to review?"}
+<- {"type":"direct_message","peer":"bob","id":8,"userId":1,"user":"alice","text":"free to review?","time":"..."}
+-> {"type":"direct_history","peer":"bob","before":8}
+<- {"type":"direct_history","peer":"bob","messages":[...]}
 <- {"type":"error","text":"..."}
 ```
+
+For direct messages, `peer` names the other account from the receiving tab's
+perspective. The server resolves that account and uses the authenticated
+sender's ID to scope storage and history. Live delivery goes to the signed-in
+tabs of both participants. PostgreSQL keeps room and private history across
+server restarts.
 
 A missing, invalid or expired token closes the socket with code `4401`.
 Other close codes: `1001` when the server shuts down (reconnect in a moment),
@@ -156,7 +175,7 @@ internal/auth/         accounts, password hashing, JWTs, the /api endpoints
 internal/chat/         the chat engine: hub, clients, WebSocket handler, protocol
 internal/jplcheck/     the analyzer behind cmd/jplcheck
 internal/postgres/     PostgreSQL stores and SQL migrations
-web/                   the browser test page, embedded into the binary
+web/                   the React + TypeScript client, embedded into the Go binary
 scripts/               coverage and fuzzing scripts used by CI and make
 docs/                  coding standards
 .github/               CI, CodeQL, release and dependency workflows; templates

@@ -6,16 +6,20 @@ GOVULNCHECK_VERSION   := v1.9.0
 TEST_DATABASE_URL     ?= postgres://chat:chat@localhost:5432/chat_test?sslmode=disable
 FUZZTIME              ?= 30s
 
-.PHONY: help run build test test-db cover fmt vet lint jpl vuln tidy check fuzz hooks tools db-up db-down clean
+.PHONY: help run build frontend test test-db cover fmt vet lint jpl vuln tidy check fuzz hooks tools db-up db-down clean
 
 help: ## Show this list
 	@awk 'BEGIN {FS = ":.*## "} /^[a-zA-Z_-]+:.*## / {printf "  \033[36m%-9s\033[0m %s\n", $$1, $$2}' $(MAKEFILE_LIST)
 
-run: ## Run the server (loads .env if it exists)
+run: frontend ## Run the server (loads .env if it exists)
 	@if [ -f .env ]; then set -a; . ./.env; set +a; fi; go run ./cmd/server
 
-build: ## Build the server into bin/realtime-chat
+build: frontend ## Build the server into bin/realtime-chat
 	CGO_ENABLED=0 go build -trimpath -o bin/realtime-chat ./cmd/server
+
+frontend: ## Install and build the React frontend
+	npm --prefix web ci
+	npm --prefix web run build
 
 test: ## Run all tests with the race detector (database tests skip without TEST_DATABASE_URL)
 	go test -race -count=1 ./...
@@ -64,4 +68,4 @@ db-down: ## Stop PostgreSQL (keeps the data; `docker compose down -v` deletes it
 	docker compose down
 
 clean: ## Remove build and coverage output
-	rm -rf bin dist coverage.out
+	rm -rf bin dist web/assets/app coverage.out

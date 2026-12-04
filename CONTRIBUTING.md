@@ -5,7 +5,7 @@ are made, and what every pull request must pass.
 
 ## Set up
 
-You need [Go 1.26+](https://go.dev/dl/), Docker (for PostgreSQL), `make`, and
+You need [Go 1.26+](https://go.dev/dl/), [Node.js 24](https://nodejs.org/), Docker (for PostgreSQL), `make`, and
 [golangci-lint](https://golangci-lint.run/) (`make tools` installs it). The
 pre-commit hooks also need Python, for [pre-commit](https://pre-commit.com/).
 
@@ -20,6 +20,10 @@ make run          # http://localhost:8080
 ```
 
 `make help` lists every task.
+
+For frontend development, run `npm --prefix web run dev` while the Go server
+is listening on port 8080. Vite serves the React source and proxies `/api`
+and `/ws` to Go.
 
 ## Making a change
 

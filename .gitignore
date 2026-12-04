@@ -5,6 +5,8 @@
 /server
 /bin/
 /dist/
+/web/node_modules/
+/web/assets/app/
 
 # Test and coverage output (only at the top level: scripts/coverage.sh is code)
 *.out

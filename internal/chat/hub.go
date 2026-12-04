@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+
+	"github.com/MITRAKER/realtime-chat/internal/auth"
 )
 
 // hubQueueSize is how many commands may wait for the hub. When the queue is
@@ -33,6 +35,7 @@ type Hub struct {
 	conns    sync.WaitGroup // connections still being served: see Wait
 	rooms    map[string]map[*Client]bool
 	clients  map[*Client]bool
+	accounts map[int64]map[*Client]bool
 	now      func() time.Time
 }
 
@@ -45,6 +48,7 @@ const (
 	cmdLeave                         // client leaves room
 	cmdBroadcast                     // send msg to everyone in room (client is unused)
 	cmdDirect                        // send msg to one client
+	cmdPrivate                       // send a saved direct message to both accounts
 )
 
 // command is one request to the hub. Every kind goes through the same
@@ -56,6 +60,7 @@ type command struct {
 	client *Client
 	room   string
 	msg    Outbound
+	peer   auth.User
 }
 
 // closeReason is the WebSocket close code and text a removed client's
@@ -78,6 +83,7 @@ func NewHub() *Hub {
 		stopped:  make(chan struct{}),
 		rooms:    make(map[string]map[*Client]bool),
 		clients:  make(map[*Client]bool),
+		accounts: make(map[int64]map[*Client]bool),
 		now:      time.Now,
 	}
 }
@@ -133,6 +139,7 @@ func (h *Hub) shutdown() {
 	}
 	clear(h.clients)
 	clear(h.rooms)
+	clear(h.accounts)
 }
 
 // submit hands a command to the hub. It waits while the hub's queue is
@@ -163,11 +170,13 @@ func (h *Hub) submit(cmd command) bool {
 func (h *Hub) apply(cmd command) {
 	switch cmd.kind {
 	case cmdRegister:
-		h.clients[cmd.client] = true
+		h.register(cmd.client, cmd.msg)
 	case cmdBroadcast:
 		// The message is already saved, so deliver it even if its sender
 		// has disconnected in the meantime.
 		h.dropSlow(h.broadcast(cmd.room, cmd.msg))
+	case cmdPrivate:
+		h.deliverPrivate(cmd.msg, cmd.peer)
 	case cmdUnregister, cmdJoin, cmdLeave, cmdDirect:
 		h.applyFromClient(cmd)
 	default:
@@ -176,6 +185,34 @@ func (h *Hub) apply(cmd command) {
 		// (JPL rule 5: check for "can't happen", and recover).
 		slog.Error("hub: unknown command kind", "kind", int(cmd.kind))
 	}
+}
+
+func (h *Hub) register(c *Client, ready Outbound) {
+	h.clients[c] = true
+	if h.accounts[c.user.ID] == nil {
+		h.accounts[c.user.ID] = make(map[*Client]bool)
+	}
+	h.accounts[c.user.ID][c] = true
+	// The client is now discoverable for private delivery. Queue ready
+	// here so the browser cannot observe it before registration.
+	if ready.Type != "" && !c.trySend(ready) {
+		h.removeClient(c, byeSlow)
+	}
+}
+
+func (h *Hub) deliverPrivate(msg Outbound, peer auth.User) {
+	h.sendAccount(msg.UserID, privateMessage(msg, peer.Username))
+	h.sendAccount(peer.ID, privateMessage(msg, msg.User))
+}
+
+func (h *Hub) sendAccount(userID int64, msg Outbound) {
+	var slow []*Client
+	for c := range h.accounts[userID] {
+		if !c.trySend(msg) {
+			slow = append(slow, c)
+		}
+	}
+	h.dropSlow(slow)
 }
 
 // applyFromClient carries out a command that only makes sense while its
@@ -199,7 +236,7 @@ func (h *Hub) applyFromClient(cmd command) {
 		if !c.trySend(cmd.msg) {
 			h.removeClient(c, byeSlow)
 		}
-	case cmdRegister, cmdBroadcast:
+	case cmdRegister, cmdBroadcast, cmdPrivate:
 		// Handled in apply. They're listed so the exhaustive linter can
 		// check that every kind has been thought about.
 	}
@@ -299,6 +336,7 @@ func (h *Hub) removeClient(c *Client, why closeReason) {
 			slog.Warn("dropping slow client", "user", gone.user.Username)
 		}
 		delete(h.clients, gone)
+		h.deleteAccountClient(gone)
 		for room := range gone.rooms {
 			for _, slow := range h.leave(gone, room) {
 				if !queued[slow] {
@@ -313,5 +351,13 @@ func (h *Hub) removeClient(c *Client, why closeReason) {
 		// that sees it closed.
 		gone.goodbye = next.why
 		close(gone.send)
+	}
+}
+
+func (h *Hub) deleteAccountClient(c *Client) {
+	connections := h.accounts[c.user.ID]
+	delete(connections, c)
+	if len(connections) == 0 {
+		delete(h.accounts, c.user.ID)
 	}
 }

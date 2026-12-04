@@ -6,3 +6,5 @@ dist
 *.out
 coverage.*
 docs
+web/node_modules
+web/assets/app
