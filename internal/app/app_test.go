@@ -118,6 +118,20 @@ func readType(t *testing.T, conn *websocket.Conn, typ string) chat.Outbound {
 	}
 }
 
+func readChatFrame(t *testing.T, conn *websocket.Conn) chat.Outbound {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	// jpl:loop returns on the first user-facing frame or fails on timeout.
+	for {
+		var msg chat.Outbound
+		must(t, wsjson.Read(ctx, conn, &msg))
+		if msg.Type != chat.TypeSystem {
+			return msg
+		}
+	}
+}
+
 func must(t *testing.T, err error) {
 	t.Helper()
 	if err != nil {
@@ -148,19 +162,60 @@ func TestEndToEndInMemory(t *testing.T) {
 	}
 }
 
+func TestDirectMessagesStayBetweenParticipants(t *testing.T) {
+	srv := startServer(t, auth.NewMemoryUserStore(), chat.NewMemoryStore(100))
+	alice, _ := connect(t, srv, signUp(t, srv, "alice"))
+	bobToken := signUp(t, srv, "bob")
+	bob, _ := connect(t, srv, bobToken)
+	bobTab, _ := connect(t, srv, bobToken)
+	carol, _ := connect(t, srv, signUp(t, srv, "carol"))
+	ctx := t.Context()
+
+	must(t, wsjson.Write(ctx, alice, chat.Inbound{Type: chat.TypeDirectSend, Peer: "BOB", Text: "private note"}))
+	assertDirect(t, alice, "bob")
+	assertDirect(t, bob, "alice")
+	assertDirect(t, bobTab, "alice")
+	// An unrelated room member receives neither the live message nor its history.
+	must(t, wsjson.Write(ctx, carol, chat.Inbound{Type: chat.TypeDirectHistory, Peer: "bob"}))
+	got := readChatFrame(t, carol)
+	if got.Type != chat.TypeDirectHistory || len(got.Messages) != 0 {
+		t.Fatalf("unrelated account got %+v", got)
+	}
+	must(t, wsjson.Write(ctx, carol, chat.Inbound{Type: chat.TypeJoin, Room: "dm:1:2"}))
+	if got := readChatFrame(t, carol); got.Type != chat.TypeError {
+		t.Fatalf("private storage key can be joined: %+v", got)
+	}
+}
+
+func assertDirect(t *testing.T, conn *websocket.Conn, peer string) {
+	t.Helper()
+	got := readChatFrame(t, conn)
+	if got.Type != chat.TypeDirectMessage || got.Peer != peer || got.User != "alice" || got.Text != "private note" || got.Room != "" {
+		t.Fatalf("direct message to %s: %+v", peer, got)
+	}
+}
+
 // TestEndToEndPostgresSurvivesRestart checks the point of a database:
 // after the server restarts, accounts and messages are still there.
 func TestEndToEndPostgresSurvivesRestart(t *testing.T) {
 	pool := postgrestest.NewPool(t)
 	first := startServer(t, postgres.NewUserStore(pool), postgres.NewMessageStore(pool))
 	chatFlow(t, first)
+	beforeRestart, _ := connect(t, first, session(t, first.URL+"/api/login", "alice", http.StatusOK))
+	must(t, wsjson.Write(t.Context(), beforeRestart, chat.Inbound{Type: chat.TypeDirectSend, Peer: "bob", Text: "private note"}))
+	assertDirect(t, beforeRestart, "bob")
 	first.Close()
 
 	// A brand-new server process: new hub, empty memory, same database.
 	second := startServer(t, postgres.NewUserStore(pool), postgres.NewMessageStore(pool))
 	token := session(t, second.URL+"/api/login", "ALICE", http.StatusOK)
-	_, history := connect(t, second, token)
+	reconnected, history := connect(t, second, token)
 	if len(history.Messages) != 1 || history.Messages[0].Text != "hello bob" || history.Messages[0].User != "alice" {
 		t.Fatalf("history after restart = %+v", history.Messages)
+	}
+	must(t, wsjson.Write(t.Context(), reconnected, chat.Inbound{Type: chat.TypeDirectHistory, Peer: "bob"}))
+	direct := readType(t, reconnected, chat.TypeDirectHistory)
+	if len(direct.Messages) != 1 || direct.Messages[0].Text != "private note" || direct.Messages[0].Room != "" {
+		t.Fatalf("direct history after restart = %+v", direct.Messages)
 	}
 }

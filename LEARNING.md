@@ -1452,4 +1452,34 @@ Under General, turn on "automatically delete head branches".
 - Why build Docker images in stages, and why run as a non-root user?
 - What is an SBOM, and why would a customer ask for one?
 
-**Next chapter:** a React and TypeScript frontend, and direct messages.
+## Chapter 4: React, TypeScript and direct messages
+
+See [web/src](web/src), [internal/chat/direct.go](internal/chat/direct.go)
+and [internal/app/app_test.go](internal/app/app_test.go).
+
+### Connect the browser
+
+The React app signs in over HTTP, keeps the returned JWT in memory and sends
+it as the first WebSocket frame. The Go hub registers a tab before returning
+`ready`, so a tab receiving that frame can already receive direct messages.
+The browser reconnects with backoff, loads the active conversation after
+reauthenticating and deduplicates live messages and paginated history by ID.
+
+Vite builds the static frontend. The Go binary embeds those assets and serves
+them on the same origin as `/api` and `/ws`. Local `make run`, the Docker build
+and GoReleaser all build the client before they compile the server.
+
+### Authorize both ends of a direct message
+
+Given a recipient username, the server looks their account up and combines its
+ID with the signed-in sender's ID to address a private conversation. Sorting
+the IDs gives both participants the same history key regardless of who sends
+the message. The private keys contain characters forbidden in public room
+names, and only the direct-message handler can derive them. It accepts one
+peer username and always supplies the other ID from the authenticated session.
+
+Once the message is saved, the hub uses its account-to-tabs index to deliver
+the event to the participants' open tabs. History uses the existing store and
+the same `before` cursor as room history. The integration tests cover a second
+tab for the recipient, a third account in the same public room, and a server
+restart with PostgreSQL.

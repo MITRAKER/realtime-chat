@@ -44,7 +44,7 @@ func newTestEnv(t *testing.T) *testEnv {
 	var once sync.Once
 	stop := func() { once.Do(func() { close(done) }) }
 
-	h := NewHandler(hub, NewMemoryStore(500), tokens)
+	h := NewHandler(hub, NewMemoryStore(500), tokens, nil)
 	h.frameRate = rate.Inf
 	srv := httptest.NewServer(h)
 	t.Cleanup(func() { srv.Close(); stop() })

@@ -8,6 +8,8 @@ project_name: realtime-chat
 before:
   hooks:
     - go mod verify
+    - npm --prefix web ci
+    - npm --prefix web run build
 
 builds:
   - id: server

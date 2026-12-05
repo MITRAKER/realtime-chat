@@ -95,6 +95,15 @@ func (s *Service) Register(ctx context.Context, username, password string) (Sess
 	return s.newSession(user)
 }
 
+// FindUser resolves a chat recipient without returning account credentials.
+func (s *Service) FindUser(ctx context.Context, username string) (User, error) {
+	if err := ValidateUsername(username); err != nil {
+		return User{}, err
+	}
+	user, _, err := s.users.UserByUsername(ctx, username)
+	return user, err
+}
+
 // Login checks a username and password and returns a new session.
 func (s *Service) Login(ctx context.Context, username, password string) (Session, error) {
 	// A name that could never have been registered can't be right, and

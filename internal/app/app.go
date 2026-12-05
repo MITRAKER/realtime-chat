@@ -30,11 +30,11 @@ type Deps struct {
 //	GET  /ws                                           the chat WebSocket
 //	GET  /healthz                                      "is the process alive?"
 //	GET  /readyz                                       "can it serve traffic?"
-//	GET  /                                             the test page
+//	GET  /                                             the chat frontend
 func Routes(d Deps) http.Handler {
 	mux := http.NewServeMux()
 	d.Auth.Routes(mux)
-	mux.Handle("GET /ws", chat.NewHandler(d.Hub, d.Messages, d.Tokens))
+	mux.Handle("GET /ws", chat.NewHandler(d.Hub, d.Messages, d.Tokens, d.Auth.FindUser))
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		writeOK(w)
 	})

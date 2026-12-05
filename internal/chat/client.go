@@ -37,12 +37,13 @@ const (
 // Splitting them means a slow network write never blocks reading,
 // and the hub never touches the network or the database directly.
 type Client struct {
-	hub     *Hub
-	store   Store
-	conn    *websocket.Conn
-	user    auth.User
-	send    chan Outbound
-	limiter *rate.Limiter // frames per second this client may send
+	hub      *Hub
+	store    Store
+	findUser func(context.Context, string) (auth.User, error)
+	conn     *websocket.Conn
+	user     auth.User
+	send     chan Outbound
+	limiter  *rate.Limiter // frames per second this client may send
 
 	// Two sets of rooms, each owned by exactly one goroutine:
 	rooms  map[string]bool // owned by the hub goroutine: who gets broadcasts
@@ -66,13 +67,14 @@ func (c *Client) trySend(m Outbound) bool {
 
 // serve registers an authenticated connection with the hub and runs until
 // the connection ends.
-func (h *Hub) serve(ctx context.Context, conn *websocket.Conn, store Store, user auth.User, limiter *rate.Limiter) {
+func (h *Handler) serve(ctx context.Context, conn *websocket.Conn, user auth.User, limiter *rate.Limiter) {
 	c := &Client{
-		hub: h, store: store, conn: conn, user: user, limiter: limiter,
+		hub: h.hub, store: h.store, findUser: h.findUser, conn: conn, user: user, limiter: limiter,
 		send:  make(chan Outbound, sendBuffer),
 		rooms: map[string]bool{}, joined: map[string]bool{},
 	}
-	if !h.submit(command{kind: cmdRegister, client: c}) {
+	ready := Outbound{Type: TypeReady, UserID: user.ID, User: user.Username}
+	if !h.hub.submit(command{kind: cmdRegister, client: c, msg: ready}) {
 		// The hub has stopped, so the server is shutting down. Say so, as
 		// the hub does to everyone it was serving.
 		_ = conn.Close(byeShutdown.code, byeShutdown.text)
@@ -87,7 +89,7 @@ func (h *Hub) serve(ctx context.Context, conn *websocket.Conn, store Store, user
 
 	// Reading stopped (the browser left or errored). Ask the hub to clean
 	// up. If the hub has already stopped, there's nothing left to clean.
-	_ = h.submit(command{kind: cmdUnregister, client: c})
+	_ = h.hub.submit(command{kind: cmdUnregister, client: c})
 	// The error only says the connection was already closed: nothing to do.
 	_ = conn.Close(websocket.StatusNormalClosure, "")
 }
@@ -123,6 +125,13 @@ func (c *Client) handle(ctx context.Context, in Inbound) bool {
 	if !c.limiter.Allow() {
 		return c.replyError("", "too many messages, slow down")
 	}
+	if in.Type == TypeDirectSend || in.Type == TypeDirectHistory {
+		return c.handleDirect(ctx, in)
+	}
+	return c.handleRoom(ctx, in)
+}
+
+func (c *Client) handleRoom(ctx context.Context, in Inbound) bool {
 	room := strings.TrimSpace(in.Room)
 	switch in.Type {
 	case TypeAuth:

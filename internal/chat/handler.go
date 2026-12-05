@@ -35,6 +35,7 @@ type Handler struct {
 	hub         *Hub
 	store       Store
 	tokens      *auth.Tokens
+	findUser    func(context.Context, string) (auth.User, error)
 	authTimeout time.Duration
 	frameRate   rate.Limit
 	frameBurst  int
@@ -42,9 +43,9 @@ type Handler struct {
 
 // NewHandler returns the WebSocket handler for a hub, message store and
 // token checker.
-func NewHandler(hub *Hub, store Store, tokens *auth.Tokens) *Handler {
+func NewHandler(hub *Hub, store Store, tokens *auth.Tokens, findUser func(context.Context, string) (auth.User, error)) *Handler {
 	return &Handler{
-		hub: hub, store: store, tokens: tokens,
+		hub: hub, store: store, tokens: tokens, findUser: findUser,
 		authTimeout: defaultAuthTimeout,
 		frameRate:   defaultFrameRate,
 		frameBurst:  defaultFrameBurst,
@@ -97,14 +98,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	})
 	defer expiry.Stop()
 
-	ctx, cancel := context.WithTimeout(r.Context(), writeTimeout)
-	err = wsjson.Write(ctx, conn, Outbound{Type: TypeReady, UserID: user.ID, User: user.Username})
-	cancel()
-	if err != nil {
-		return
-	}
 	limiter := rate.NewLimiter(h.frameRate, h.frameBurst)
-	h.hub.serve(r.Context(), conn, h.store, user, limiter)
+	h.serve(r.Context(), conn, user, limiter)
 }
 
 // authenticate waits for the first frame and checks its token.
