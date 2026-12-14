@@ -25,7 +25,7 @@ conversation and a live private exchange between two synthetic accounts.
 | 3 | Professional repo: CI/CD, linters, security scans, fuzzing, NASA/JPL coding rules, releases | done |
 | 4 | React + TypeScript frontend, direct messages | done |
 | 5 | Several servers kept in sync with Redis pub/sub, presence, typing indicators, rate limits | done |
-| 6 | Load testing with k6, Docker Compose deployment, architecture write-up | planned |
+| 6 | Load testing with k6, Docker Compose deployment, architecture write-up | done |
 
 ## Run it
 
@@ -55,6 +55,17 @@ account's username under **Direct messages**. The recipient can open a thread
 from the sidebar when a private message arrives. To see earlier conversations
 after signing in again, open the other person's username. Account sessions
 live in browser memory, so reloading the page requires signing in again.
+
+**The full deployment** (step 6): three servers behind nginx, with
+PostgreSQL and Redis, all in Docker. [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+explains how it fits together and what happens when a piece fails.
+
+```sh
+export JWT_SECRET=$(openssl rand -hex 32)
+make deploy-up                       # then open http://localhost:8080
+make loadtest PROFILE=smoke          # k6, through nginx (load and spike too)
+make deploy-down
+```
 
 **With Docker** (the same small image that releases publish):
 
@@ -187,6 +198,23 @@ make fuzz      # each fuzz test for 30 seconds
 make vuln      # known vulnerabilities in the code and its dependencies
 ```
 
+## Performance
+
+[loadtest/chat.js](loadtest/chat.js) is a k6 script in which every virtual
+user logs in, joins a room of about 15 people and sends a message every 3
+seconds. It measures the time from sending to delivery to every member of the
+room, across servers. On three servers sharing one 4-core machine with
+PostgreSQL, Redis and k6 itself:
+
+| Profile | People | Messages delivered | Delivery p95 | p99 | Failed logins |
+|---------|--------|--------------------|--------------|-----|---------------|
+| load | 300 for 2 min | 218,000 (920/s) | 11 ms | 18 ms | 0 |
+| spike | 0 to 1,000 in 20 s, held 40 s | 297,000 (1,960/s) | 5 ms | 8 ms | 0 |
+
+[loadtest/README.md](loadtest/README.md) has the commands and the full
+numbers. CI runs the smoke profile through nginx against the Docker Compose
+deployment on every pull request.
+
 ## Quality and security
 
 Every pull request must pass the CI workflow: about 50 linters with zero
@@ -197,6 +225,8 @@ dependency review run on every pull request too, fuzz tests run every day, and
 Dependabot keeps dependencies current. Pushing a version tag publishes a
 release.
 
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): the pieces, how a message
+  travels, failure modes, deployment and scaling
 - [docs/CODING_STANDARDS.md](docs/CODING_STANDARDS.md): the JPL rules and how
   each one is enforced
 - [CONTRIBUTING.md](CONTRIBUTING.md): how to make a change, commit messages,
@@ -216,8 +246,10 @@ internal/chat/         the chat engine: hub, clients, WebSocket handler, protoco
 internal/cluster/      Redis pub/sub bus and shared rate limiter for several servers
 internal/jplcheck/     the analyzer behind cmd/jplcheck
 internal/postgres/     PostgreSQL stores and SQL migrations
+deploy/                Docker Compose deployment: 3 servers, nginx, PostgreSQL, Redis
+loadtest/              k6 load test and its results
 web/                   the React + TypeScript client, embedded into the Go binary
 scripts/               coverage and fuzzing scripts used by CI and make
-docs/                  coding standards
+docs/                  architecture, coding standards, screenshots
 .github/               CI, CodeQL, release and dependency workflows; templates
 ```

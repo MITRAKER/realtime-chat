@@ -6,11 +6,14 @@ GOVULNCHECK_VERSION   := v1.9.0
 TEST_DATABASE_URL     ?= postgres://chat:chat@localhost:5432/chat_test?sslmode=disable
 TEST_REDIS_URL        ?= redis://localhost:6379/1
 FUZZTIME              ?= 30s
+K6_IMAGE              := grafana/k6:2.4.0
+PROFILE               ?= smoke
+BASE_URL              ?= http://127.0.0.1:8080
 
-.PHONY: help run build frontend test test-db cover fmt vet lint jpl vuln tidy check fuzz hooks tools db-up db-down clean
+.PHONY: help run build frontend test test-db cover fmt vet lint jpl vuln tidy check fuzz hooks tools db-up db-down deploy-up deploy-down loadtest clean
 
 help: ## Show this list
-	@awk 'BEGIN {FS = ":.*## "} /^[a-zA-Z_-]+:.*## / {printf "  \033[36m%-9s\033[0m %s\n", $$1, $$2}' $(MAKEFILE_LIST)
+	@awk 'BEGIN {FS = ":.*## "} /^[a-zA-Z_-]+:.*## / {printf "  \033[36m%-11s\033[0m %s\n", $$1, $$2}' $(MAKEFILE_LIST)
 
 run: frontend ## Run the server (loads .env if it exists)
 	@if [ -f .env ]; then set -a; . ./.env; set +a; fi; go run ./cmd/server
@@ -54,6 +57,16 @@ check: tidy vet lint jpl test ## Run CI's main checks (do this before pushing)
 
 fuzz: ## Run each fuzz test for 30 seconds (or FUZZTIME=5m)
 	./scripts/fuzz.sh $(FUZZTIME)
+
+deploy-up: ## Start 3 servers + nginx + PostgreSQL + Redis on :8080 (needs JWT_SECRET)
+	docker compose -f deploy/compose.yaml up -d --build --wait
+
+deploy-down: ## Stop the deployment (keeps the database volume)
+	docker compose -f deploy/compose.yaml down
+
+loadtest: ## Run the k6 load test (PROFILE=smoke|load|spike, BASE_URL=...)
+	docker run --rm --network host -v "$(CURDIR)/loadtest:/scripts:ro" $(K6_IMAGE) \
+		run -e PROFILE=$(PROFILE) -e BASE_URL=$(BASE_URL) /scripts/chat.js
 
 hooks: ## Install the git hooks (needs: pip install pre-commit)
 	pre-commit install --install-hooks

@@ -150,6 +150,36 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
+  deploy:
+    name: Deploy with Docker Compose and smoke-test with k6
+    runs-on: ubuntu-latest
+    env:
+      # A throwaway secret for this run's containers, which never leave the
+      # runner. compose.yaml refuses to start without one.
+      JWT_SECRET: ci-only-throwaway-secret-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@v7
+      # The production-shaped stack from deploy/compose.yaml: three chat
+      # servers behind nginx, with PostgreSQL and Redis. --wait returns once
+      # every health check passes, or fails the job if one never does.
+      - name: Start three servers, nginx, PostgreSQL and Redis
+        run: docker compose -f deploy/compose.yaml up -d --build --wait --wait-timeout 300
+      # Ten people chatting for 30 s through the load balancer. k6 exits
+      # non-zero if a threshold in loadtest/chat.js fails (logins, delivery
+      # latency, error frames).
+      - name: k6 smoke test through nginx
+        run: >-
+          docker run --rm --network host
+          -v "$PWD/loadtest:/scripts:ro"
+          grafana/k6:2.4.0 run -e PROFILE=smoke -e BASE_URL=http://127.0.0.1:8080
+          /scripts/chat.js
+      - name: Server logs
+        if: failure()
+        run: docker compose -f deploy/compose.yaml logs --no-color
+      - name: Stop the stack
+        if: always()
+        run: docker compose -f deploy/compose.yaml down -v
+
   fuzz:
     name: Fuzz tests (daily)
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
@@ -175,7 +205,7 @@ jobs:
   ci-ok:
     name: CI OK
     if: always()
-    needs: [lint, test, vulncheck, build, fuzz]
+    needs: [lint, test, vulncheck, build, deploy, fuzz]
     runs-on: ubuntu-latest
     steps:
       - name: All jobs passed

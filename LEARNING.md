@@ -1664,3 +1664,159 @@ without waiting 15 real seconds.
   window, token bucket: what are the trade-offs? Should it fail open or
   closed?
 - Why must the INCR and EXPIRE happen atomically?
+
+## Chapter 6: Load testing, deployment and the architecture write-up
+
+**Code for this chapter:** `loadtest/`, `deploy/`, `docs/ARCHITECTURE.md`,
+and the `deploy` job in `.github/workflows/ci.yml`
+
+### 6.1 Why load test at all
+
+Unit tests prove the code is *correct*. They say nothing about whether it is
+*fast enough*, or what breaks first when a thousand people arrive at once.
+A load test answers questions an interviewer will ask about any system you
+claim to have built: how many users, how fast, and what is the bottleneck?
+
+Three kinds of test are worth knowing by name:
+
+| Kind | Shape | Answers |
+|------|-------|---------|
+| **smoke** | a handful of users, briefly | does it work at all under real traffic? (CI runs this) |
+| **load** | the traffic you expect, held for minutes | does it meet its targets in normal use? |
+| **spike** | a sudden jump far above normal | does it survive a surge, and recover? |
+
+There are also *soak* tests (normal load for hours, to find leaks) and
+*stress* tests (keep adding load until something breaks, to find the limit).
+
+### 6.2 k6
+
+[k6](https://k6.io) runs test scripts written in JavaScript, with each
+*virtual user* (VU) running the default function in a loop. Its WebSocket
+module (`k6/websockets`) has the same API as the browser's, so
+`loadtest/chat.js` reads like a tiny chat client: log in, join a room, send a
+message and a typing notice every 3 seconds, close after 30 seconds.
+
+The interesting part is **what** to measure. k6 measures connection times by
+itself, but the number that matters for chat is *how long a message takes to
+reach the other people in the room*. So each message carries the time it was
+sent (`t=1765749600000`), and every VU that receives it records
+`now - t` in a custom `Trend` metric. Because the VUs of one room are spread
+over all three servers, this includes the trip through Redis. All VUs run in
+the same k6 process, so they share one clock and the subtraction is fair.
+
+Two details keep the test honest:
+
+- **Thresholds are the pass/fail line**, written down before the run:
+  `message_latency: p(95)<250, p(99)<1000`, 99% of logins succeed, and no
+  more than a few error frames. A load test without thresholds only produces
+  numbers; with them, it produces a verdict, and CI can fail on it.
+- **The test respects the product's own limits.** Several VUs share an
+  account like tabs of one person, and the script keeps their combined rate
+  under the 30-messages-per-10-seconds account limit from chapter 5.
+  Otherwise the test would mostly measure the rate limiter saying no.
+
+Percentiles, not averages: an average of 5 ms can hide one user in a hundred
+waiting a full second. p95 and p99 describe the slow tail that people
+actually notice.
+
+### 6.3 Results, and how to read them
+
+On one 4-core machine running three chat servers, PostgreSQL, Redis *and*
+k6, 300 people chatting for two minutes got 218,000 message deliveries with
+a p95 of 11 ms and a p99 of 18 ms. The numbers in `loadtest/README.md` are
+from the same machine.
+
+Be careful what you claim from such a run. Everything shared one machine, so
+it shows the software has no obvious bottleneck at this size; it doesn't say
+how many users a production cluster can hold. To find that you would run k6
+from separate machines against separate servers, increase the load until a
+threshold fails (a stress test), and watch which resource ran out first: CPU
+on the chat servers, PostgreSQL inserts, or Redis.
+
+### 6.4 Docker Compose: the whole system in one file
+
+`deploy/compose.yaml` describes the deployment from `docs/ARCHITECTURE.md`:
+three chat servers built from the repository's `Dockerfile`, nginx in front,
+PostgreSQL and Redis behind. Things worth pointing out:
+
+- **YAML anchors** (`x-chat: &chat`, then `<<: *chat`) define the chat
+  service once. The three copies differ only in `NODE_ID`.
+- **Health checks with `depends_on: condition: service_healthy`** give a
+  correct start-up order: databases first, then the servers, then nginx once
+  all three servers answer. `docker compose up --wait` returns only when
+  everything is healthy, which is what makes it usable in CI.
+- **The image has no shell**, so the usual `curl` health check is impossible.
+  The binary checks itself instead: `realtime-chat healthcheck` asks
+  `127.0.0.1:8080/healthz` and exits 0 or 1.
+- **The secret is required, not defaulted.** `${JWT_SECRET:?...}` makes
+  Compose refuse to start without it. Every server must have the *same*
+  secret, or a token issued by one is rejected by the others.
+- **Hardening** costs a few lines: `read_only: true`, `cap_drop: [ALL]`,
+  `no-new-privileges`, CPU and memory limits, and only nginx publishes a
+  port, on `127.0.0.1`.
+
+### 6.5 Load balancing WebSockets with nginx
+
+`deploy/nginx.conf` has the three settings that matter for WebSockets:
+
+1. **The upgrade headers.** A WebSocket starts as an HTTP request with
+   `Upgrade: websocket` and `Connection: upgrade`. Those are *hop-by-hop*
+   headers, which proxies drop by default, so nginx must copy them
+   explicitly and use HTTP/1.1 to the server.
+2. **Timeouts.** nginx closes a proxied connection that is quiet for 60
+   seconds by default. Our servers ping every 30 seconds, and the timeout is
+   raised to an hour anyway.
+3. **`least_conn`.** Round robin spreads *requests* evenly, but a WebSocket
+   lasts for hours. After a server restarts, round robin would leave it
+   nearly empty while the others stay full. `least_conn` sends each new
+   connection to the server with the fewest open ones.
+
+There is one subtle trap: the chat server refuses WebSockets whose `Origin`
+doesn't match the `Host` header (chapter 2's protection against other
+websites). nginx's `$host` drops the port, so `Host: localhost` would not
+match `Origin: http://localhost:8080`. `$http_host` passes it on unchanged.
+
+Notice what is *not* needed: sticky sessions. Because logins are JWTs and
+messages cross servers through Redis, any server can serve any browser, and
+a reconnect can land anywhere.
+
+### 6.6 Testing the deployment in CI
+
+The `deploy` job in `ci.yml` starts the Compose stack on the GitHub runner,
+runs the k6 smoke test through nginx, prints the server logs if anything
+failed, and always tears the stack down. It catches a whole class of bugs
+that unit tests can't: a broken Dockerfile, a typo in `nginx.conf`, a wrong
+environment variable, a health check that never passes. The tests in Go
+prove the parts; this job proves they fit together.
+
+### 6.7 Writing the architecture down
+
+`docs/ARCHITECTURE.md` is the page to read before the code: the pieces and
+what each one owns, the life of a message as a sequence diagram, a table of
+failure modes, the deployment, and the known next steps for scaling. GitHub
+renders the Mermaid diagrams in it as pictures.
+
+The failure-mode table is the part worth practising out loud. For each
+component, say what users see when it fails, and why the design makes that
+acceptable. It is the core of most system-design interviews.
+
+### 6.8 Try it yourself
+
+1. `make deploy-up`, open two browsers, then `docker compose -f
+   deploy/compose.yaml stop chat-1`. Who notices, and how quickly do they
+   recover? Start it again.
+2. Run `make loadtest PROFILE=load` and, in another terminal,
+   `docker stats`. Which container works hardest?
+3. Stop Redis during a load test. Which thresholds fail, and why?
+4. Change the ROOMS environment variable to put everyone in one room. What
+   happens to the number of deliveries and to the latency? Why does fan-out
+   matter more than the number of senders?
+
+### Interview questions this chapter prepares you for
+
+- How did you load test it? What did you measure, and why percentiles?
+- What is the difference between load, stress, spike and soak tests?
+- How do you load balance WebSockets? Do you need sticky sessions?
+- What happens to connected users when you deploy a new version?
+- Walk me through what happens when Redis, PostgreSQL or one server fails.
+- What would you change to support 100 times more users?

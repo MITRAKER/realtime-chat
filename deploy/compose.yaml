@@ -1,0 +1,121 @@
+# A production-shaped deployment on one machine: three chat servers behind
+# an nginx load balancer, sharing one PostgreSQL and one Redis.
+#
+#   export JWT_SECRET=$(openssl rand -hex 32)
+#   docker compose -f deploy/compose.yaml up -d --build --wait
+#   open http://localhost:8080
+#   docker compose -f deploy/compose.yaml down        (add -v to delete the data)
+#
+# docs/ARCHITECTURE.md explains the pieces; loadtest/README.md how to load
+# test them.
+name: realtime-chat
+
+# Everything the three chat servers have in common. Only NODE_ID differs.
+x-chat: &chat
+  build:
+    context: ..
+  image: realtime-chat:local
+  restart: unless-stopped
+  environment: &chat-env
+    DATABASE_URL: postgres://chat:${POSTGRES_PASSWORD:-chat}@db:5432/chat?sslmode=disable
+    REDIS_URL: redis://redis:6379/0
+    # Every server must sign and check tokens with the same secret, or a
+    # login on one server is refused by the others.
+    JWT_SECRET: "${JWT_SECRET:?set JWT_SECRET first, see the top of this file}"
+    MAX_CONNECTIONS: ${MAX_CONNECTIONS:-10000}
+  depends_on:
+    db:
+      condition: service_healthy
+    redis:
+      condition: service_healthy
+  # The image has no shell, so the binary checks itself.
+  healthcheck:
+    test: ["CMD", "/realtime-chat", "healthcheck"]
+    interval: 5s
+    timeout: 3s
+    retries: 10
+  # Defence in depth: nothing in the container can be changed, and no
+  # process in it can gain privileges.
+  read_only: true
+  security_opt:
+    - no-new-privileges:true
+  cap_drop: [ALL]
+  ulimits:
+    nofile: 65536 # one file descriptor per WebSocket
+  deploy:
+    resources:
+      limits:
+        cpus: "1"
+        memory: 512M
+
+services:
+  chat-1:
+    <<: *chat
+    environment:
+      <<: *chat-env
+      NODE_ID: chat-1
+  chat-2:
+    <<: *chat
+    environment:
+      <<: *chat-env
+      NODE_ID: chat-2
+  chat-3:
+    <<: *chat
+    environment:
+      <<: *chat-env
+      NODE_ID: chat-3
+
+  # The only service with a published port. It spreads new connections
+  # over the servers that have the fewest (least_conn), and passes
+  # WebSocket upgrades through. See nginx.conf.
+  lb:
+    image: nginx:1.29-alpine
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${PORT:-8080}:80"
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+    depends_on:
+      chat-1:
+        condition: service_healthy
+      chat-2:
+        condition: service_healthy
+      chat-3:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1/lb-health"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    ulimits:
+      nofile: 65536
+
+  db:
+    image: postgres:17
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: chat
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-chat}
+      POSTGRES_DB: chat
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U chat -d chat"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  # Redis only carries events and rate-limit counters: nothing in it has to
+  # survive a restart, so persistence is off.
+  redis:
+    image: redis:8-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+volumes:
+  db-data:

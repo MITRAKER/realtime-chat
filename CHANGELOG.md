@@ -14,6 +14,22 @@ be the first release, v0.3.0, once its pull request is merged and tagged (see
 that workflow existed: tagging them v0.1.0 and v0.2.0 would only mark them in
 the history, with no release notes, binaries or image.
 
+### Step 6: load tests, deployment and architecture
+
+#### Added
+
+- `deploy/compose.yaml`: three chat servers behind nginx (`least_conn`,
+  WebSocket upgrades), with PostgreSQL and Redis, health checks, start-up
+  order, read-only containers without capabilities, and resource limits.
+  `make deploy-up` / `make deploy-down`.
+- `loadtest/chat.js`: a k6 script with smoke, load and spike profiles that
+  measures message delivery latency across servers, with thresholds as the
+  pass/fail line. `make loadtest`. Results in `loadtest/README.md`.
+- A CI job that starts the Compose deployment and runs the k6 smoke test
+  through nginx on every pull request.
+- `docs/ARCHITECTURE.md`: the pieces, the life of a message, presence,
+  failure modes, deployment and next steps for scaling.
+
 ### Step 5: several servers, presence, typing indicators and rate limits
 
 #### Added
