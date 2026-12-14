@@ -1483,3 +1483,184 @@ the event to the participants' open tabs. History uses the existing store and
 the same `before` cursor as room history. The integration tests cover a second
 tab for the recipient, a third account in the same public room, and a server
 restart with PostgreSQL.
+
+## Chapter 5: Several servers, presence, typing and rate limits
+
+**Code for this chapter:** `internal/chat/cluster.go`, `presence.go`,
+`limits.go`, `memorybus.go`, `internal/cluster/` and `cmd/server/main.go`
+
+### 5.1 Why one server stops being enough
+
+One Go server can hold tens of thousands of WebSockets, but it is still one
+machine: it can crash, it has to restart for every release, and its CPU is
+finite. The usual answer is to run several identical servers behind a load
+balancer (scaling *out*), instead of buying a bigger machine (scaling *up*).
+
+Plain HTTP APIs scale out easily, because each request stands alone: any
+server can answer it, as long as the data is in a shared database. That is why
+step 2 chose JWTs over server-side sessions: every server can check a token
+with the shared secret, and none has to ask the others.
+
+WebSockets are harder, because a connection *stays* on one server. If alice is
+connected to server A and bob to server B, the message alice sends arrives at
+A, but only B can write to bob's socket. Each hub only knows its own clients.
+The servers have to tell each other what happens.
+
+### 5.2 Redis pub/sub: a message bus between servers
+
+Redis is an in-memory data store, and one of its features is
+**publish/subscribe**: a client `SUBSCRIBE`s to a channel, and every message
+anyone `PUBLISH`es to that channel is pushed to every subscriber at once. That
+is exactly the shape we need: each server subscribes to
+`realtime-chat:events` and publishes what happens on it.
+
+```text
+ browser ──ws── server A ──PUBLISH──▶ Redis ──push──▶ server B ──ws── browser
+                  │                                      │
+                  └─────────────── PostgreSQL ───────────┘
+```
+
+What travels is an `Event` (`internal/chat/cluster.go`): the sending server's
+name, a kind, and the message. Room messages, "joined"/"left", direct
+messages and "typing" all become events. The receiving hub replays them to
+its own clients, and ignores events with its own name on them (Redis sends
+them back to the publisher too).
+
+Three design decisions are worth knowing for an interview:
+
+1. **The database stays the source of truth.** A message is saved first, then
+   published. Its ID comes from PostgreSQL, so it is the same on every
+   server, and a browser that sees it both live and in history drops the
+   duplicate by ID (chapter 4). This also means several servers need
+   `DATABASE_URL`: in-memory stores would hand out clashing IDs.
+2. **Pub/sub is fire and forget.** A server that is restarting misses
+   whatever is published meanwhile. For live chat that is acceptable: the
+   missed messages are in history. If we needed every event delivered
+   (billing, say), Redis Streams or Kafka would keep them for late readers.
+3. **The hub never waits for Redis.** Chapter 2.8 kept the database out of
+   the hub's goroutine; the same rule holds for the network. The hub puts
+   events in a buffered `outbox` channel, and a separate goroutine publishes
+   them. If Redis is slow and the outbox fills up, new events are dropped
+   with a warning. Other servers miss some live messages, but this server
+   keeps serving its own users at full speed. Incoming events go the other
+   way: the subscriber goroutine turns each into an ordinary hub command, so
+   the one goroutine that owns the maps still does all the work, in order.
+
+`Bus` is a two-method interface, so tests run whole clusters in one process
+with `MemoryBus`, and `internal/cluster` tests the Redis version against
+[miniredis](https://github.com/alicebob/miniredis) locally and a real Redis
+in CI.
+
+### 5.3 Presence: who is online, across servers
+
+"Who is in this room?" now has a distributed answer. Each hub knows its own
+connections exactly (`h.local`: room → account → number of connections). For
+the others it keeps what each server last told it (`h.remote`).
+
+Every server keeps the others informed in two ways:
+
+- **Changes, as they happen.** Every "joined"/"left" event carries `here`:
+  whether the sending server still has a connection of that account in the
+  room. The receiving server updates its picture of that server, then works
+  out `online` itself: someone can leave on server B and still be in the room
+  through a tab on server C.
+- **A full snapshot every 5 seconds** (a *sync*), also sent in answer to a new
+  server's "hello". Snapshots repair anything a missed event got wrong, and
+  they double as a **heartbeat**: a server that has not been heard from for
+  15 seconds has crashed or lost Redis, and its people go offline. A server
+  that shuts down cleanly says "bye" so the others don't have to wait.
+
+This "soft state with expiry" pattern is everywhere in distributed systems
+(DNS TTLs, service-discovery leases, Kubernetes node heartbeats): rather than
+trying to clean up perfectly after a crash, make every fact expire unless it
+is renewed. Nothing needs cleaning up in Redis either: it only carries
+messages, it stores no presence.
+
+For browsers, the cost matters. Sending the whole member list on every change
+would be n frames of n names: n² work for every join in a big room. Instead a
+browser asks for the list once after joining, and then each "joined"/"left"
+message carries a single `online` flag.
+
+### 5.4 Typing indicators: cheap, lossy and throttled
+
+"alice is typing…" is the opposite of a chat message: nobody minds if one is
+lost, and only the latest one matters. So typing frames are never saved, and
+are throttled at both ends: the browser sends one at most every 2.5 seconds
+while a key is being pressed, and the server passes on at most one per second
+per connection, dropping the rest silently. The browser shows the indicator
+for 4 seconds after the last one, and clears it as soon as that person's
+message arrives. The hub skips the typist's own tabs.
+
+### 5.5 Rate limits that hold across servers
+
+Step 2 limited frames per connection with a **token bucket** in memory. With
+many servers, that is easy to get around: open 20 tabs, or connect to every
+server, and you get 20 times the limit. So step 5 adds three limits:
+
+| Limit | Protects against | Where it is counted |
+|-------|------------------|---------------------|
+| 30 messages / 10 s per account | spam from many tabs or servers | Redis, shared by all servers |
+| 20 connections per account per server | one stolen token opening thousands of sockets | the hub's account index |
+| `MAX_CONNECTIONS` per server | running out of memory | a semaphore in the handler: 503 + `Retry-After` |
+
+The account limit is a **fixed window** counter: `INCR` a key named after the
+account, and give it an expiry the first time. Two details matter:
+
+- The `INCR` and the `PEXPIRE` run together in one Lua script, which Redis
+  executes atomically. As two separate commands, a crash between them would
+  leave a counter without an expiry, and that account could never send
+  again.
+- If Redis is down, the limiter **fails open**: messages are allowed and a
+  warning is logged. The per-connection limit still applies, and a chat that
+  stops working whenever Redis hiccups would be worse than a few extra
+  messages. A login limiter, guarding passwords, should fail *closed*
+  instead. Choosing which way each limit fails is a real design decision.
+
+A fixed window lets someone send 30 messages at the end of one window and 30
+at the start of the next. A sliding window or a token bucket in Redis fixes
+that at the cost of more Redis work; for "stop floods" the simple version is
+enough.
+
+The connection semaphore is a buffered channel used as a counter: sending into
+it takes a slot (or fails at once with `select`/`default` when it's full),
+and the deferred receive gives the slot back. This also closes the last gap
+in JPL rule 3's table: the number of connections, and so the memory they use,
+now has a ceiling.
+
+### 5.6 Testing a cluster
+
+`TestMessagesCrossServers` and its neighbours in `internal/chat` start two
+real HTTP servers whose hubs share a `MemoryBus` and a message store, and
+drive them with real WebSocket clients. One subtle bug showed up straight
+away: an event published before the other server has *subscribed* is lost,
+exactly as with Redis. The test helpers therefore wait until every server is
+listening (`MemoryBus.subscribers`, and `PUBSUB NUMSUB` for Redis) before
+sending anything. The hub-level tests feed hand-made events with a fake clock
+to check timeouts, "bye", unknown kinds and the cap on tracked servers
+without waiting 15 real seconds.
+
+### 5.7 Try it yourself
+
+1. Start two servers as in the README and sign in on each. Stop one with
+   Ctrl+C: the other one's users see that person go offline at once (the
+   "bye"). Now kill one with `kill -9`: it takes up to 15 seconds. Why?
+2. Run `redis-cli monitor` while you chat, and watch the events go by.
+3. Stop Redis while two servers run. What still works, and what doesn't?
+   What does `/readyz` say, and why should a load balancer care?
+4. Change the account limit to a sliding window using a Redis sorted set
+   (`ZADD`, `ZREMRANGEBYSCORE`, `ZCARD`). What does it cost per message?
+
+### Interview questions this chapter prepares you for
+
+- How do you scale WebSocket servers horizontally? What is different from
+  stateless HTTP?
+- Why publish *after* saving to the database? What breaks if you do it the
+  other way round?
+- What delivery guarantees does Redis pub/sub give? When would you use Redis
+  Streams or Kafka instead?
+- How do you detect that a server in a cluster has died? What is a heartbeat,
+  and how do you pick the timeout?
+- How would you implement a distributed rate limiter? Fixed window, sliding
+  window, token bucket: what are the trade-offs? Should it fail open or
+  closed?
+- Why must the INCR and EXPIRE happen atomically?

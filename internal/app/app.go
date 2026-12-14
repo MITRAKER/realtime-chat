@@ -22,6 +22,10 @@ type Deps struct {
 	// Ready reports whether the server can serve traffic (for example, the
 	// database answers). Nil means always ready.
 	Ready func(*http.Request) error
+	// Limiter counts each account's messages. Nil means no account limit.
+	Limiter chat.MessageLimiter
+	// MaxConnections caps this server's WebSockets. Zero means no cap.
+	MaxConnections int
 }
 
 // Routes returns the server's HTTP routes:
@@ -34,7 +38,8 @@ type Deps struct {
 func Routes(d Deps) http.Handler {
 	mux := http.NewServeMux()
 	d.Auth.Routes(mux)
-	mux.Handle("GET /ws", chat.NewHandler(d.Hub, d.Messages, d.Tokens, d.Auth.FindUser))
+	mux.Handle("GET /ws", chat.NewHandler(d.Hub, d.Messages, d.Tokens, d.Auth.FindUser,
+		chat.WithMessageLimiter(d.Limiter), chat.WithMaxConnections(d.MaxConnections)))
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		writeOK(w)
 	})

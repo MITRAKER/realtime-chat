@@ -8,6 +8,14 @@
 //	JWT_SECRET    secret for signing login tokens, at least 32 bytes;
 //	              if empty, a random one is made (logins reset on restart)
 //	TOKEN_TTL     how long a login lasts (default "24h")
+//	REDIS_URL     Redis URL; set it to run several servers as one cluster
+//	NODE_ID       this server's name in the cluster (default: host name)
+//	MAX_CONNECTIONS  WebSocket connections this server serves at once
+//	              (default 10000)
+//
+// `realtime-chat healthcheck` asks a running server on this machine
+// whether it is alive, for container health checks: the image has no shell
+// and no curl.
 package main
 
 import (
@@ -21,12 +29,14 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
 	"time"
 
 	"github.com/MITRAKER/realtime-chat/internal/app"
 	"github.com/MITRAKER/realtime-chat/internal/auth"
 	"github.com/MITRAKER/realtime-chat/internal/chat"
+	"github.com/MITRAKER/realtime-chat/internal/cluster"
 	"github.com/MITRAKER/realtime-chat/internal/postgres"
 	"github.com/MITRAKER/realtime-chat/web"
 )
@@ -41,7 +51,19 @@ var version = "dev"
 // to stop.
 const shutdownTimeout = 10 * time.Second
 
+// defaultMaxConnections is how many WebSockets one server serves at once
+// unless MAX_CONNECTIONS says otherwise. Each costs about 20 KB for its
+// goroutines and buffers, so 10000 is about 200 MB.
+const defaultMaxConnections = 10_000
+
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "healthcheck" {
+		if err := healthcheck(context.Background(), os.Getenv); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	if err := run(context.Background(), os.Getenv, nil); err != nil {
 		slog.Error("server failed", "err", err)
 		os.Exit(1)
@@ -54,6 +76,9 @@ type config struct {
 	databaseURL string
 	jwtSecret   []byte
 	tokenTTL    time.Duration
+	redisURL    string
+	nodeID      string
+	maxConns    int
 }
 
 // loadConfig reads the configuration through getenv: os.Getenv in
@@ -70,12 +95,29 @@ func loadConfig(getenv func(string) string) (config, error) {
 	if err != nil {
 		return config{}, err
 	}
+	maxConns, err := strconv.Atoi(cmp.Or(getenv("MAX_CONNECTIONS"), strconv.Itoa(defaultMaxConnections)))
+	if err != nil || maxConns < 1 {
+		return config{}, fmt.Errorf("MAX_CONNECTIONS must be a positive number, got %q", getenv("MAX_CONNECTIONS"))
+	}
 	return config{
 		addr:        cmp.Or(getenv("ADDR"), ":8080"),
 		databaseURL: getenv("DATABASE_URL"),
 		jwtSecret:   secret,
 		tokenTTL:    ttl,
+		redisURL:    getenv("REDIS_URL"),
+		nodeID:      cmp.Or(getenv("NODE_ID"), hostname()),
+		maxConns:    maxConns,
 	}, nil
+}
+
+// hostname names this server in the cluster when NODE_ID isn't set. In
+// Docker it is the container ID, which is different for every container.
+func hostname() string {
+	name, err := os.Hostname()
+	if err != nil || name == "" {
+		return "server"
+	}
+	return name
 }
 
 // jwtSecret checks JWT_SECRET's value, or makes a random secret for local
@@ -130,6 +172,73 @@ func openStores(ctx context.Context, databaseURL string) (stores, error) {
 	}, nil
 }
 
+// clustering is how this server works with the others: a bus to share
+// events and a limiter to share message counts. Both are nil, and ready
+// always says yes, when the server runs alone.
+type clustering struct {
+	bus     chat.Bus
+	limiter chat.MessageLimiter
+	ready   func(*http.Request) error
+	close   func()
+}
+
+// openCluster connects to Redis when redisURL is set.
+func openCluster(ctx context.Context, redisURL string) (clustering, error) {
+	if redisURL == "" {
+		return clustering{
+			limiter: chat.NewMemoryLimiter(chat.DefaultMessageLimit, chat.DefaultMessageWindow),
+			ready:   func(*http.Request) error { return nil },
+			close:   func() {},
+		}, nil
+	}
+	rdb, err := cluster.Open(ctx, redisURL)
+	if err != nil {
+		return clustering{}, err
+	}
+	slog.Info("using Redis: this server is part of a cluster")
+	return clustering{
+		bus:     cluster.NewBus(rdb, ""),
+		limiter: cluster.NewLimiter(rdb, chat.DefaultMessageLimit, chat.DefaultMessageWindow),
+		ready:   func(r *http.Request) error { return rdb.Ping(r.Context()).Err() },
+		close:   func() { _ = rdb.Close() }, // exiting: nothing to do about an error
+	}, nil
+}
+
+// bothReady is ready when the database and Redis both answer.
+func bothReady(db, redis func(*http.Request) error) func(*http.Request) error {
+	return func(r *http.Request) error {
+		if db != nil {
+			if err := db(r); err != nil {
+				return err
+			}
+		}
+		return redis(r)
+	}
+}
+
+// healthcheck asks the server on this machine for /healthz.
+func healthcheck(ctx context.Context, getenv func(string) string) error {
+	_, port, err := net.SplitHostPort(cmp.Or(getenv("ADDR"), ":8080"))
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1:"+port+"/healthz", http.NoBody)
+	if err != nil {
+		return err
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return err
+	}
+	_ = resp.Body.Close() // only the status matters
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("healthz answered %s", resp.Status)
+	}
+	return nil
+}
+
 // run builds the server from the environment and serves until ctx is
 // cancelled or the process gets Ctrl+C (SIGINT) or SIGTERM.
 //
@@ -155,6 +264,11 @@ func run(ctx context.Context, getenv func(string) string, listening func(net.Add
 	}
 	// Closed last (defers run in reverse), after the HTTP server has stopped.
 	defer st.close()
+	cl, err := openCluster(ctx, cfg.redisURL)
+	if err != nil {
+		return err
+	}
+	defer cl.close()
 	// Listen before the slow setup below, so a port that's already taken
 	// fails at once. Connections that arrive early wait in the queue.
 	var lc net.ListenConfig
@@ -174,12 +288,13 @@ func run(ctx context.Context, getenv func(string) string, listening func(net.Add
 	// HTTP requests, and WebSockets have left the HTTP server's hands. So
 	// serve also waits for the hub (hub.Wait), or the program could end
 	// before the goodbyes are sent.
-	hub := chat.NewHub()
+	hub := chat.NewHubWith(chat.HubOptions{Node: cfg.nodeID, Bus: cl.bus})
 	go hub.Run(ctx.Done())
 
 	routes := app.Routes(app.Deps{
 		Auth: authService, Tokens: tokens, Hub: hub,
-		Messages: st.messages, Static: web.Files, Ready: st.ready,
+		Messages: st.messages, Static: web.Files, Ready: bothReady(st.ready, cl.ready),
+		Limiter: cl.limiter, MaxConnections: cfg.maxConns,
 	})
 	srv := app.NewHTTPServer(cfg.addr, routes, app.DefaultTimeouts())
 	if listening != nil {

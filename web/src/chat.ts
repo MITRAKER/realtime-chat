@@ -11,7 +11,15 @@ export type Thread = {
   messages: Message[]
   more: boolean
   unread: number
+  online: string[] // rooms: who is in the room right now, on any server
+  typing: Record<string, number> // who is typing, until when (ms since epoch)
 }
+
+// How long "alice is typing" stays up after her last typing frame. Browsers
+// send one every typingEvery ms while someone types, so a little more than
+// that keeps the indicator steady.
+const typingShown = 4_000
+const typingEvery = 2_500
 
 type Frame = {
   type: string
@@ -26,11 +34,13 @@ type Frame = {
   more?: boolean
   token?: string
   before?: number
+  users?: string[]
+  online?: boolean
 }
 
 function thread(scope: Scope, name: string): Thread {
   const key = scope + ':' + (scope === 'direct' ? name.toLowerCase() : name)
-  return { key, scope, name, messages: [], more: false, unread: 0 }
+  return { key, scope, name, messages: [], more: false, unread: 0, online: [], typing: {} }
 }
 
 const general = thread('room', 'general')
@@ -39,6 +49,16 @@ function mergeMessages(messages: Message[], incoming: Message[]) {
   const byId = new Map(messages.map(message => [message.id, message]))
   for (const message of incoming) byId.set(message.id, message)
   return [...byId.values()].sort((left, right) => left.id - right.id)
+}
+
+function withPresence(online: string[], user: string, present: boolean) {
+  const others = online.filter(name => name !== user)
+  return present ? [...others, user].sort() : others
+}
+
+function withoutTyping(typing: Record<string, number>, user: string) {
+  if (!(user in typing)) return typing
+  return Object.fromEntries(Object.entries(typing).filter(([name]) => name !== user))
 }
 
 function historyFrame(conversation: Thread, before?: number): Frame {
@@ -56,6 +76,14 @@ export function useChat(session: Session) {
   const [status, setStatus] = useState<Connection>('Connecting')
   const [error, setError] = useState('')
   const [directError, setDirectError] = useState('')
+  const lastTyping = useRef(0)
+  const [, setClock] = useState(0)
+
+  // Re-render every second so typing indicators disappear on time.
+  useEffect(() => {
+    const timer = window.setInterval(() => setClock(Date.now()), 1_000)
+    return () => window.clearInterval(timer)
+  }, [])
 
   function select(next: Thread) {
     focused.current = next
@@ -76,7 +104,7 @@ export function useChat(session: Session) {
       if (frame.type === 'ready') {
         setStatus('Online')
         delay = 800
-        socket.current?.send(JSON.stringify(historyFrame(focused.current)))
+        enter(focused.current)
       } else if (frame.type === 'error') {
         if (frame.peer?.toLowerCase() === pendingDirect.current) {
           pendingDirect.current = null
@@ -84,9 +112,34 @@ export function useChat(session: Session) {
         } else {
           setError(frame.text ?? 'The chat server could not complete the action.')
         }
+      } else if (frame.type === 'presence' || frame.type === 'system' || frame.type === 'typing') {
+        updateRoomState(frame)
       } else {
         updateThread(frame)
       }
+    }
+
+    function enter(conversation: Thread) {
+      socket.current?.send(JSON.stringify(historyFrame(conversation)))
+      if (conversation.scope === 'room') socket.current?.send(JSON.stringify({ type: 'presence', room: conversation.name }))
+    }
+
+    // updateRoomState keeps track of who is online and who is typing.
+    function updateRoomState(frame: Frame) {
+      const typing = frame.type === 'typing'
+      const name = frame.peer && typing ? frame.peer : frame.room
+      if (!name) return
+      const key = thread(frame.room ? 'room' : 'direct', name).key
+      setThreads(current => {
+        const previous = current[key]
+        if (!previous) return current
+        let { online, typing: typists } = previous
+        if (frame.users) online = frame.users
+        else if (frame.user && !typing) online = withPresence(online, frame.user, Boolean(frame.online))
+        if (typing && frame.user) typists = { ...typists, [frame.user]: Date.now() + typingShown }
+        else if (frame.user && !frame.online) typists = withoutTyping(typists, frame.user)
+        return { ...current, [key]: { ...previous, online, typing: typists } }
+      })
     }
 
     function updateThread(frame: Frame) {
@@ -112,6 +165,8 @@ export function useChat(session: Session) {
             messages: mergeMessages(previous.messages, incoming),
             more: frame.id ? previous.more : Boolean(frame.more),
             unread: previous.unread + unread,
+            // Once someone's message arrives, they have stopped typing it.
+            typing: frame.user ? withoutTyping(previous.typing, frame.user) : previous.typing,
           },
         }
       })
@@ -159,7 +214,20 @@ export function useChat(session: Session) {
   function open(next: Thread) {
     pendingDirect.current = null
     select(next)
-    send(historyFrame(next))
+    if (send(historyFrame(next)) && next.scope === 'room') send({ type: 'presence', room: next.name })
+  }
+
+  // typing tells the others, at most every typingEvery ms, that this
+  // person is writing a message in the open conversation.
+  function typing() {
+    const now = Date.now()
+    if (now - lastTyping.current < typingEvery) return
+    if (status !== 'Online' || socket.current?.readyState !== WebSocket.OPEN) return
+    lastTyping.current = now
+    const conversation = threads[active.key] ?? active
+    socket.current.send(JSON.stringify(conversation.scope === 'direct'
+      ? { type: 'typing', peer: conversation.name }
+      : { type: 'typing', room: conversation.name }))
   }
 
   function startDirect(name: string) {
@@ -168,8 +236,14 @@ export function useChat(session: Session) {
   }
 
   const conversation = threads[active.key] ?? active
+  const now = Date.now()
+  const typists = Object.entries(conversation.typing)
+    .filter(([user, until]) => until > now && user !== session.user.username)
+    .map(([user]) => user)
   return {
     conversation,
+    typists,
+    typing,
     threads: Object.values(threads),
     status,
     error,
@@ -180,6 +254,7 @@ export function useChat(session: Session) {
     loadOlder: () => send(historyFrame(conversation, conversation.messages[0]?.id)),
     post: (text: string) => {
       setError('')
+      lastTyping.current = 0
       return conversation.scope === 'direct'
         ? send({ type: 'direct_send', peer: conversation.name, text })
         : send({ type: 'send', room: conversation.name, text })

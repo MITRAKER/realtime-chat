@@ -30,10 +30,15 @@ func (c *Client) handleDirect(ctx context.Context, in Inbound) bool {
 	if peer.ID == c.user.ID {
 		return c.directError(peer.Username, "choose another account")
 	}
-	if in.Type == TypeDirectHistory {
+	switch in.Type {
+	case TypeDirectHistory:
 		return c.directHistory(dctx, peer, in.Before)
+	case TypeTyping:
+		typing := Outbound{Type: TypeTyping, Peer: c.user.Username, UserID: c.user.ID, User: c.user.Username}
+		return c.hub.submit(command{kind: cmdAccount, peer: peer, msg: typing})
+	default: // TypeDirectSend, the only type left
+		return c.postDirect(dctx, peer, in.Text)
 	}
-	return c.postDirect(dctx, peer, in.Text)
 }
 
 func (c *Client) postDirect(ctx context.Context, peer auth.User, text string) bool {
@@ -43,6 +48,9 @@ func (c *Client) postDirect(ctx context.Context, peer auth.User, text string) bo
 	}
 	if problem := textProblem(text); problem != "" {
 		return c.directError(peer.Username, problem)
+	}
+	if !c.allowMessage(ctx) {
+		return c.directError(peer.Username, tooFast)
 	}
 	msg, err := c.store.SaveMessage(ctx, privateKey(c.user.ID, peer.ID), c.user, text)
 	if err != nil {

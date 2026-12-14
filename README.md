@@ -24,7 +24,7 @@ conversation and a live private exchange between two synthetic accounts.
 | 2 | Accounts (bcrypt), JWT login, WebSocket auth, PostgreSQL history with paging | done |
 | 3 | Professional repo: CI/CD, linters, security scans, fuzzing, NASA/JPL coding rules, releases | done |
 | 4 | React + TypeScript frontend, direct messages | done |
-| 5 | Several servers kept in sync with Redis pub/sub, presence, typing indicators, rate limits | planned |
+| 5 | Several servers kept in sync with Redis pub/sub, presence, typing indicators, rate limits | done |
 | 6 | Load testing with k6, Docker Compose deployment, architecture write-up | planned |
 
 ## Run it
@@ -67,6 +67,22 @@ Released versions also come as ready-made binaries on the
 [releases page](https://github.com/MITRAKER/realtime-chat/releases) and as the
 image `ghcr.io/mitraker/realtime-chat`.
 
+**Several servers as one** (step 5). Start PostgreSQL and Redis, then two
+servers on different ports that share them. Sign in on each port in a
+different browser window: messages, who is online and "is typing" all cross
+from one server to the other.
+
+```sh
+docker compose up -d                 # PostgreSQL and Redis
+export DATABASE_URL='postgres://chat:chat@localhost:5432/chat?sslmode=disable'
+export REDIS_URL=redis://localhost:6379/0 JWT_SECRET=$(openssl rand -hex 32)
+make frontend
+ADDR=:8081 NODE_ID=chat-1 go run ./cmd/server &
+ADDR=:8082 NODE_ID=chat-2 go run ./cmd/server &
+```
+
+![Two browsers on two servers: presence and a typing indicator](docs/images/two-servers-presence-typing.png)
+
 ### Configuration
 
 | Variable | Default | Meaning |
@@ -75,6 +91,9 @@ image `ghcr.io/mitraker/realtime-chat`.
 | `DATABASE_URL` | empty | PostgreSQL URL; empty means in-memory storage |
 | `JWT_SECRET` | random | token signing secret, at least 32 characters |
 | `TOKEN_TTL` | `24h` | how long a login lasts |
+| `REDIS_URL` | empty | Redis URL; set it on every server to run them as one cluster |
+| `NODE_ID` | host name | this server's name in the cluster, different on each server |
+| `MAX_CONNECTIONS` | `10000` | WebSocket connections this server serves at once |
 
 ## API
 
@@ -85,7 +104,7 @@ image `ghcr.io/mitraker/realtime-chat`.
 | `GET /api/me` | `Authorization: Bearer <token>` | `200 {"id", "username"}` |
 | `GET /ws` | WebSocket, see below | |
 | `GET /healthz` | | `200` while the process runs |
-| `GET /readyz` | | `200` when the database answers |
+| `GET /readyz` | | `200` when the database and Redis answer |
 
 **WebSocket protocol.** Every frame is one JSON object with a `type`:
 
@@ -103,6 +122,10 @@ image `ghcr.io/mitraker/realtime-chat`.
 <- {"type":"direct_message","peer":"bob","id":8,"userId":1,"user":"alice","text":"free to review?","time":"..."}
 -> {"type":"direct_history","peer":"bob","before":8}
 <- {"type":"direct_history","peer":"bob","messages":[...]}
+-> {"type":"presence","room":"general"}             who is online in the room?
+<- {"type":"presence","room":"general","users":["alice","bob"]}
+-> {"type":"typing","room":"general"}               or {"type":"typing","peer":"bob"}
+<- {"type":"typing","room":"general","userId":1,"user":"alice"}
 <- {"type":"error","text":"..."}
 ```
 
@@ -112,13 +135,26 @@ sender's ID to scope storage and history. Live delivery goes to the signed-in
 tabs of both participants. PostgreSQL keeps room and private history across
 server restarts.
 
+**Presence.** After joining, ask once for the room's `presence`. From then
+on, every `system` frame ("alice joined", "alice left") carries `online`:
+whether that person still has a connection in the room, on any server. A
+`presence` frame with `user` and `online` reports a change that happened
+without a join or leave, such as a server going down. Typing frames go to
+everyone in the room except the typist's own tabs; the browser shows them
+for a few seconds.
+
 A missing, invalid or expired token closes the socket with code `4401`.
+More than 20 connections for one account on one server close with `4429`.
 Other close codes: `1001` when the server shuts down (reconnect in a moment),
 `1007` for a frame that isn't valid JSON, and `1008` when the server drops a
 client that can't keep up.
 
 **Limits.** Each connection may send 10 frames per second on average (bursts
-of 20); faster senders get an error frame. Messages are at most 2000 bytes.
+of 20); faster senders get an error frame. Each account may send 30 messages
+per 10 seconds, counted across all its tabs and all servers (in Redis), and
+one "typing" frame per second per connection is passed on. A server serves at
+most `MAX_CONNECTIONS` WebSockets; past that, `/ws` answers `503` with
+`Retry-After: 1`. Messages are at most 2000 bytes.
 Room names are 1-64 letters, digits, `_` or `-`, and one connection can join
 up to 100 rooms. Usernames are 3-32 letters, digits, `_` or `-`; passwords are
 at least 8 characters and at most 72 bytes, without the NUL character. When too
@@ -131,11 +167,14 @@ many logins arrive at once, `/api/login` and `/api/register` answer `503` with
 go test -race ./...
 ```
 
-Database tests are skipped unless `TEST_DATABASE_URL` is set. With
+Database tests are skipped unless `TEST_DATABASE_URL` is set. Redis tests
+use an in-process [miniredis](https://github.com/alicebob/miniredis) unless
+`TEST_REDIS_URL` points at a real Redis (CI does both). With
 `docker compose up -d` running:
 
 ```sh
-TEST_DATABASE_URL='postgres://chat:chat@localhost:5432/chat_test?sslmode=disable' go test -race ./...
+TEST_DATABASE_URL='postgres://chat:chat@localhost:5432/chat_test?sslmode=disable' \
+TEST_REDIS_URL=redis://localhost:6379/1 go test -race ./...
 ```
 
 The Makefile has a task for each of CI's main checks (`make help` lists them all):
@@ -172,7 +211,9 @@ cmd/server/            main(): configuration, wiring, graceful shutdown
 cmd/jplcheck/          the NASA/JPL rule checker (run: make jpl)
 internal/app/          HTTP routes, end-to-end tests
 internal/auth/         accounts, password hashing, JWTs, the /api endpoints
-internal/chat/         the chat engine: hub, clients, WebSocket handler, protocol
+internal/chat/         the chat engine: hub, clients, WebSocket handler, protocol,
+                       presence, typing, limits, cluster events
+internal/cluster/      Redis pub/sub bus and shared rate limiter for several servers
 internal/jplcheck/     the analyzer behind cmd/jplcheck
 internal/postgres/     PostgreSQL stores and SQL migrations
 web/                   the React + TypeScript client, embedded into the Go binary

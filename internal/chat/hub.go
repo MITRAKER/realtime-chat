@@ -1,6 +1,7 @@
 package chat
 
 import (
+	"cmp"
 	"context"
 	"log/slog"
 	"sync"
@@ -37,6 +38,23 @@ type Hub struct {
 	clients  map[*Client]bool
 	accounts map[int64]map[*Client]bool
 	now      func() time.Time
+
+	// maxPerAccount is how many connections one account may have open on
+	// this server at once (JPL rule 3: every count has a maximum).
+	maxPerAccount int
+
+	// local counts, for each room, how many of this server's connections
+	// each account has in it: the account is "here" while its count is
+	// above zero. See presence.go.
+	local map[string]map[int64]*member
+
+	// The cluster: other servers this hub keeps in sync with through bus.
+	// bus is nil when the server runs alone. See cluster.go.
+	node     string                // this server's name in the cluster
+	bus      Bus                   // nil: a single server
+	outbox   chan Event            // events waiting to be published
+	remote   map[string]*nodeState // what each other server last told us
+	busLoops sync.WaitGroup        // publish and subscribe goroutines
 }
 
 type commandKind int
@@ -49,6 +67,12 @@ const (
 	cmdBroadcast                     // send msg to everyone in room (client is unused)
 	cmdDirect                        // send msg to one client
 	cmdPrivate                       // send a saved direct message to both accounts
+	cmdTyping                        // client is typing in a room
+	cmdAccount                       // send msg to every connection of account peer
+	cmdWho                           // client asks who is online in a room
+	cmdRemote                        // an event from another server
+	cmdHello                         // subscribed to the bus: introduce ourselves
+	cmdSync                          // time to tell the cluster who is here
 )
 
 // command is one request to the hub. Every kind goes through the same
@@ -61,6 +85,7 @@ type command struct {
 	room   string
 	msg    Outbound
 	peer   auth.User
+	event  Event // only in cmdRemote
 }
 
 // closeReason is the WebSocket close code and text a removed client's
@@ -74,17 +99,51 @@ var (
 	byeNormal   = closeReason{websocket.StatusNormalClosure, ""}
 	byeSlow     = closeReason{websocket.StatusPolicyViolation, "too slow to keep up"}
 	byeShutdown = closeReason{websocket.StatusGoingAway, "server shutting down"}
+	byeTooMany  = closeReason{StatusTooManyConnections, "too many connections for this account"}
 )
 
-// NewHub returns a hub with no clients. Start it with Run.
+// StatusTooManyConnections closes a connection that would take its account
+// over the per-account limit. Like 4401, it borrows the HTTP status code
+// (429 Too Many Requests) so it's easy to recognise.
+const StatusTooManyConnections websocket.StatusCode = 4429
+
+// defaultMaxPerAccount allows a person a few devices and plenty of tabs,
+// but stops one stolen token from opening thousands of connections.
+const defaultMaxPerAccount = 20
+
+// HubOptions configures a hub. The zero value is a single server with the
+// default limits.
+type HubOptions struct {
+	// Node names this server in the cluster. Each server needs a different
+	// one: events carry it, so a server can ignore its own.
+	Node string
+	// Bus connects this hub to the other servers. Nil runs it alone.
+	Bus Bus
+	// MaxConnsPerAccount caps one account's connections to this server.
+	// Zero means defaultMaxPerAccount.
+	MaxConnsPerAccount int
+}
+
+// NewHub returns a single-server hub with no clients. Start it with Run.
 func NewHub() *Hub {
+	return NewHubWith(HubOptions{})
+}
+
+// NewHubWith returns a hub configured by o. Start it with Run.
+func NewHubWith(o HubOptions) *Hub {
 	return &Hub{
-		commands: make(chan command, hubQueueSize),
-		stopped:  make(chan struct{}),
-		rooms:    make(map[string]map[*Client]bool),
-		clients:  make(map[*Client]bool),
-		accounts: make(map[int64]map[*Client]bool),
-		now:      time.Now,
+		commands:      make(chan command, hubQueueSize),
+		stopped:       make(chan struct{}),
+		rooms:         make(map[string]map[*Client]bool),
+		clients:       make(map[*Client]bool),
+		accounts:      make(map[int64]map[*Client]bool),
+		now:           time.Now,
+		maxPerAccount: cmp.Or(o.MaxConnsPerAccount, defaultMaxPerAccount),
+		local:         make(map[string]map[int64]*member),
+		node:          o.Node,
+		bus:           o.Bus,
+		outbox:        make(chan Event, outboxSize),
+		remote:        make(map[string]*nodeState),
 	}
 }
 
@@ -92,11 +151,23 @@ func NewHub() *Hub {
 // When done is closed it disconnects everyone and returns.
 func (h *Hub) Run(done <-chan struct{}) {
 	defer close(h.stopped)
+	// A nil channel is never ready, so a hub without a bus never syncs.
+	var syncTick <-chan time.Time
+	if h.bus != nil {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel() // stops the bus goroutines once the hub has stopped
+		h.startBus(ctx)
+		ticker := time.NewTicker(syncInterval)
+		defer ticker.Stop()
+		syncTick = ticker.C
+	}
 	// jpl:loop runs for the life of the server; returns when done is closed.
 	for {
 		select {
 		case cmd := <-h.commands:
 			h.apply(cmd)
+		case <-syncTick:
+			h.apply(command{kind: cmdSync})
 		case <-done:
 			h.shutdown()
 			return
@@ -119,6 +190,7 @@ func (h *Hub) Wait(ctx context.Context) error {
 	go func() {
 		<-h.stopped
 		h.conns.Wait()
+		h.busLoops.Wait() // the last events, such as "bye", are published
 		close(finished)
 	}()
 	select {
@@ -140,6 +212,10 @@ func (h *Hub) shutdown() {
 	clear(h.clients)
 	clear(h.rooms)
 	clear(h.accounts)
+	clear(h.local)
+	// Tell the other servers at once that everyone here is gone, instead
+	// of letting them find out when our presence expires.
+	h.publish(Event{Kind: EventBye})
 }
 
 // submit hands a command to the hub. It waits while the hub's queue is
@@ -175,9 +251,22 @@ func (h *Hub) apply(cmd command) {
 		// The message is already saved, so deliver it even if its sender
 		// has disconnected in the meantime.
 		h.dropSlow(h.broadcast(cmd.room, cmd.msg))
+		h.publish(Event{Kind: EventRoom, Room: cmd.room, Msg: cmd.msg})
 	case cmdPrivate:
 		h.deliverPrivate(cmd.msg, cmd.peer)
-	case cmdUnregister, cmdJoin, cmdLeave, cmdDirect:
+		h.publish(Event{Kind: EventPrivate, Msg: cmd.msg, Peer: cmd.peer.ID, PeerName: cmd.peer.Username})
+	case cmdAccount:
+		h.sendAccount(cmd.peer.ID, cmd.msg)
+		h.publish(Event{Kind: EventAccount, Msg: cmd.msg, Peer: cmd.peer.ID})
+	case cmdRemote:
+		h.applyRemote(cmd.event)
+	case cmdHello:
+		h.publish(Event{Kind: EventHello})
+		h.publishSync()
+	case cmdSync:
+		h.expireNodes()
+		h.publishSync()
+	case cmdUnregister, cmdJoin, cmdLeave, cmdDirect, cmdTyping, cmdWho:
 		h.applyFromClient(cmd)
 	default:
 		// Impossible unless someone adds a command kind and forgets it
@@ -188,6 +277,13 @@ func (h *Hub) apply(cmd command) {
 }
 
 func (h *Hub) register(c *Client, ready Outbound) {
+	if len(h.accounts[c.user.ID]) >= h.maxPerAccount {
+		// Not registered, so no other command can reach it: closing send
+		// here is the only close.
+		c.goodbye = byeTooMany
+		close(c.send)
+		return
+	}
 	h.clients[c] = true
 	if h.accounts[c.user.ID] == nil {
 		h.accounts[c.user.ID] = make(map[*Client]bool)
@@ -236,7 +332,16 @@ func (h *Hub) applyFromClient(cmd command) {
 		if !c.trySend(cmd.msg) {
 			h.removeClient(c, byeSlow)
 		}
-	case cmdRegister, cmdBroadcast, cmdPrivate:
+	case cmdTyping:
+		if c.rooms[cmd.room] {
+			h.dropSlow(h.broadcast(cmd.room, cmd.msg))
+			h.publish(Event{Kind: EventRoom, Room: cmd.room, Msg: cmd.msg})
+		}
+	case cmdWho:
+		if !c.trySend(Outbound{Type: TypePresence, Room: cmd.room, Users: h.whoIsHere(cmd.room)}) {
+			h.removeClient(c, byeSlow)
+		}
+	case cmdRegister, cmdBroadcast, cmdPrivate, cmdAccount, cmdRemote, cmdHello, cmdSync:
 		// Handled in apply. They're listed so the exhaustive linter can
 		// check that every kind has been thought about.
 	}
@@ -255,7 +360,8 @@ func (h *Hub) join(c *Client, room string) []*Client {
 	}
 	members[c] = true
 	c.rooms[room] = true
-	return h.broadcast(room, h.systemMessage(c, room, "joined"))
+	h.addLocal(room, c.user)
+	return h.announce(room, h.systemMessage(c, room, "joined"))
 }
 
 // leave takes c out of a room and announces it. It returns the clients that
@@ -267,11 +373,23 @@ func (h *Hub) leave(c *Client, room string) []*Client {
 	}
 	delete(members, c)
 	delete(c.rooms, room)
+	h.removeLocal(room, c.user.ID)
+	msg := h.systemMessage(c, room, "left")
 	if len(members) == 0 {
 		delete(h.rooms, room) // don't keep empty rooms around forever
+		// Nobody here hears it, but the other servers must.
+		h.publishSystem(room, msg)
 		return nil
 	}
-	return h.broadcast(room, h.systemMessage(c, room, "left"))
+	return h.announce(room, msg)
+}
+
+// announce sends a "joined" or "left" message to the room, here and on
+// every other server. It returns the clients that were too slow to take it.
+func (h *Hub) announce(room string, msg Outbound) []*Client {
+	msg.Online = h.isOnline(room, msg.UserID)
+	h.publishSystem(room, msg)
+	return h.broadcast(room, msg)
 }
 
 func (h *Hub) systemMessage(c *Client, room, verb string) Outbound {
@@ -285,9 +403,15 @@ func (h *Hub) systemMessage(c *Client, room, verb string) Outbound {
 // blocks: a client whose send buffer is full is too slow, and instead of
 // waiting for it (which would stall the whole hub) broadcast returns it so
 // the caller can drop it.
+//
+// "Someone is typing" goes to everyone except the account that is typing:
+// its other tabs know already.
 func (h *Hub) broadcast(room string, msg Outbound) []*Client {
 	var slow []*Client
 	for c := range h.rooms[room] {
+		if msg.Type == TypeTyping && c.user.ID == msg.UserID {
+			continue
+		}
 		if !c.trySend(msg) {
 			slow = append(slow, c)
 		}
