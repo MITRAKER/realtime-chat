@@ -17,7 +17,7 @@ on every pull request.
 |---|------------------|--------------------|-------------|
 | 1 | Simple control flow: no `goto`, no recursion | Same. Also limit nesting and complexity | `jplcheck`, `nestif`, `gocognit`, `gocyclo` |
 | 2 | Every loop has a fixed upper bound | Loops over data are bounded by limits. Loops that run "until shut down" must document how they end | `jplcheck` (`jpl:loop` comments), code review |
-| 3 | No dynamic memory allocation after start-up | Go needs the heap, so instead every queue, buffer and input has a hard maximum size; connection counts get theirs in step 5 | limits table below, tests, review |
+| 3 | No dynamic memory allocation after start-up | Go needs the heap, so instead every queue, buffer, input and connection count has a hard maximum size | limits table below, tests, review |
 | 4 | Functions fit on one page (about 60 lines) | Max 60 lines and 40 statements | `funlen` |
 | 5 | At least two assertions per function | Validate every input at trust boundaries; check invariants explicitly; fuzz tests | review, `go test -fuzz` |
 | 6 | Declare data at the smallest possible scope | Same; package-level state only for constants, errors and embedded files | compiler, `ineffassign`, `wastedassign`, review |
@@ -83,9 +83,8 @@ memory that grows without limit eventually runs out.
 **In Go:** the garbage collector is not optional, so we keep the spirit:
 **nothing may grow without a limit.** Every buffer, queue and input size has a
 hard maximum, so no single message, request or connection can take more than
-its share. The last two rows are the gaps that remain: until step 5 adds
-per-user limits, someone who opens enough connections can still make the
-server run out of memory.
+its share, and since step 5 the number of connections has a ceiling too. The
+last row is the gap that remains, and only in development mode.
 
 | Limit | Value | Where |
 |-------|-------|-------|
@@ -107,7 +106,14 @@ server run out of memory.
 | Database connections | pool maximum | `pool_max_conns` in `DATABASE_URL` |
 | In-memory history per room | 500 | `NewMemoryStore(500)`, `cmd/server/main.go` |
 | Shutdown (requests and chat goodbyes) | 10 s | `shutdownTimeout`, `cmd/server/main.go` |
-| Connections, per user and in total | **none yet** (step 5) | `Handler.ServeHTTP`, `internal/chat/handler.go` |
+| Connections per server | 10000 (`MAX_CONNECTIONS`); more get 503 | `WithMaxConnections`, `internal/chat/handler.go` |
+| Connections per account, per server | 20; more are closed with 4429 | `defaultMaxPerAccount`, `internal/chat/hub.go` |
+| Messages per account, all servers together | 30 per 10 s | `DefaultMessageLimit`, `internal/chat/limits.go` (Redis: `internal/cluster`) |
+| Accounts the in-memory message limiter remembers | 100000 | `maxLimiterKeys`, `internal/chat/limits.go` |
+| "Typing" frames passed on per connection | 1 per second | `typingEvery`, `internal/chat/client.go` |
+| Events waiting to go to other servers | 4096 (then dropped) | `outboxSize`, `internal/chat/cluster.go` |
+| Other servers tracked | 256 | `maxNodes` |
+| One event from Redis | 4 MB | `maxEventSize`, `internal/cluster/cluster.go` |
 | Accounts and rooms without PostgreSQL | **none**: every one stays in memory | `MemoryUserStore`, `MemoryStore` (production uses `DATABASE_URL`) |
 
 A new limit goes in this table.

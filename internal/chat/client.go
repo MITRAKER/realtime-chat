@@ -25,6 +25,10 @@ const (
 	maxTextLength   = 2000             // bytes, not characters: "é" is 2 bytes
 	maxRoomsPerConn = 100              // stops one connection from joining millions of rooms
 	historyPageSize = 50
+	// typingEvery is the most often one connection's "typing" frames are
+	// passed on. Browsers send one every few seconds while a key is
+	// pressed; more than one a second adds nothing anyone can see.
+	typingEvery = time.Second
 )
 
 // Client is one browser tab connected over a WebSocket.
@@ -43,7 +47,9 @@ type Client struct {
 	conn     *websocket.Conn
 	user     auth.User
 	send     chan Outbound
-	limiter  *rate.Limiter // frames per second this client may send
+	limiter  *rate.Limiter  // frames per second this client may send
+	typing   *rate.Limiter  // "typing" frames passed on; nil: all of them
+	limits   MessageLimiter // messages per account, across servers; nil: none
 
 	// Two sets of rooms, each owned by exactly one goroutine:
 	rooms  map[string]bool // owned by the hub goroutine: who gets broadcasts
@@ -70,6 +76,7 @@ func (c *Client) trySend(m Outbound) bool {
 func (h *Handler) serve(ctx context.Context, conn *websocket.Conn, user auth.User, limiter *rate.Limiter) {
 	c := &Client{
 		hub: h.hub, store: h.store, findUser: h.findUser, conn: conn, user: user, limiter: limiter,
+		typing: rate.NewLimiter(rate.Every(typingEvery), 1), limits: h.limits,
 		send:  make(chan Outbound, sendBuffer),
 		rooms: map[string]bool{}, joined: map[string]bool{},
 	}
@@ -125,7 +132,10 @@ func (c *Client) handle(ctx context.Context, in Inbound) bool {
 	if !c.limiter.Allow() {
 		return c.replyError("", "too many messages, slow down")
 	}
-	if in.Type == TypeDirectSend || in.Type == TypeDirectHistory {
+	if in.Type == TypeTyping && c.typing != nil && !c.typing.Allow() {
+		return true // too soon after the last one: nobody would notice it
+	}
+	if in.Type == TypeDirectSend || in.Type == TypeDirectHistory || (in.Type == TypeTyping && in.Peer != "") {
 		return c.handleDirect(ctx, in)
 	}
 	return c.handleRoom(ctx, in)
@@ -136,7 +146,7 @@ func (c *Client) handleRoom(ctx context.Context, in Inbound) bool {
 	switch in.Type {
 	case TypeAuth:
 		return c.replyError("", "already authenticated")
-	case TypeJoin, TypeLeave, TypeHistory, TypeSend:
+	case TypeJoin, TypeLeave, TypeHistory, TypeSend, TypeTyping, TypePresence:
 		if !validRoomName(room) {
 			return c.replyError("", "room name must be 1-64 characters: letters, digits, _ or -")
 		}
@@ -150,9 +160,41 @@ func (c *Client) handleRoom(ctx context.Context, in Inbound) bool {
 		return c.leave(room)
 	case TypeHistory:
 		return c.history(ctx, room, in.Before)
+	case TypeTyping, TypePresence:
+		return c.roomSignal(in.Type, room)
 	default: // TypeSend, the only type left
 		return c.post(ctx, room, in.Text)
 	}
+}
+
+// roomSignal handles "typing" and "presence" frames for a room the client
+// has joined.
+func (c *Client) roomSignal(typ, room string) bool {
+	if !c.joined[room] {
+		return c.replyError(room, "join the room first")
+	}
+	if typ == TypePresence {
+		return c.hub.submit(command{kind: cmdWho, client: c, room: room})
+	}
+	typing := Outbound{Type: TypeTyping, Room: room, UserID: c.user.ID, User: c.user.Username}
+	return c.hub.submit(command{kind: cmdTyping, client: c, room: room, msg: typing})
+}
+
+// allowMessage checks the account's message limit. If the limiter itself
+// fails (Redis is down), the message is allowed: the per-connection limit
+// still holds, and chat staying up matters more than a perfect count.
+func (c *Client) allowMessage(ctx context.Context) bool {
+	if c.limits == nil {
+		return true
+	}
+	lctx, cancel := context.WithTimeout(ctx, limiterTimeout)
+	defer cancel()
+	ok, err := c.limits.Allow(lctx, messageKey(c.user.ID))
+	if err != nil {
+		slog.Warn("message limiter failed, allowing the message", "err", err)
+		return true
+	}
+	return ok
 }
 
 // join subscribes the client to a room and sends it the latest messages.
@@ -202,6 +244,9 @@ func (c *Client) post(ctx context.Context, room, text string) bool {
 	if !c.joined[room] {
 		return c.replyError(room, "join the room before sending")
 	}
+	if !c.allowMessage(ctx) {
+		return c.replyError(room, tooFast)
+	}
 	sctx, cancel := context.WithTimeout(ctx, storeTimeout)
 	msg, err := c.store.SaveMessage(sctx, room, c.user, text)
 	cancel()
@@ -228,6 +273,9 @@ func (c *Client) sendHistory(ctx context.Context, room string, before int64) boo
 	}
 	return c.reply(Outbound{Type: TypeHistory, Room: room, Messages: msgs, More: more})
 }
+
+// tooFast is the error for an account over its message limit.
+const tooFast = "you are sending messages too fast, wait a few seconds"
 
 // roomPattern is the rule for room names: the same characters as
 // usernames (ASCII letters, digits, '_' and '-'), 1 to maxRoomName of them.

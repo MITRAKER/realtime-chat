@@ -133,6 +133,7 @@ function Workspace({ session, signOut }: { session: Session; signOut: () => void
           <div>
             <p className="conversation-kind">{privateChat ? 'Direct message' : 'Room'}</p>
             <h1>{privateChat ? '@' : '#'}{conversation.name}</h1>
+            {!privateChat && online && <Presence users={conversation.online} />}
           </div>
           <div className="connection" data-online={online} role="status">
             <span aria-hidden="true" />{chat.status}
@@ -140,11 +141,35 @@ function Workspace({ session, signOut }: { session: Session; signOut: () => void
         </header>
         <Transcript key={'transcript:' + conversation.key} thread={conversation} userId={session.user.id}
           online={online} loadOlder={chat.loadOlder} />
+        <Typing users={chat.typists} />
         <Composer key={'composer:' + conversation.key} online={online} expired={chat.status === 'Session expired'}
-          thread={conversation} error={chat.error} post={chat.post} />
+          thread={conversation} error={chat.error} post={chat.post} typing={chat.typing} />
       </main>
     </div>
   )
+}
+
+// Presence lists who is in the room right now, on any server.
+function Presence({ users }: { users: string[] }) {
+  if (users.length === 0) return null
+  const shown = users.slice(0, 5)
+  return (
+    <p className="presence" aria-label={users.length + ' online: ' + users.join(', ')}>
+      <span className="presence-dot" aria-hidden="true" />
+      {users.length} online
+      <span className="presence-names" aria-hidden="true">
+        {shown.join(', ')}{users.length > shown.length ? ' and ' + (users.length - shown.length) + ' more' : ''}
+      </span>
+    </p>
+  )
+}
+
+function Typing({ users }: { users: string[] }) {
+  let text = ''
+  if (users.length === 1) text = users[0] + ' is typing…'
+  else if (users.length === 2) text = users[0] + ' and ' + users[1] + ' are typing…'
+  else if (users.length > 2) text = 'Several people are typing…'
+  return <p className="typing" aria-live="polite">{text}</p>
 }
 
 function ThreadLinks({ threads, active, open }: { threads: Thread[]; active: string; open: (thread: Thread) => void }) {
@@ -221,8 +246,8 @@ function Transcript({ thread, userId, online, loadOlder }: {
   )
 }
 
-function Composer({ thread, online, expired, error, post }: {
-  thread: Thread; online: boolean; expired: boolean; error: string; post: (text: string) => boolean
+function Composer({ thread, online, expired, error, post, typing }: {
+  thread: Thread; online: boolean; expired: boolean; error: string; post: (text: string) => boolean; typing: () => void
 }) {
   const [draft, setDraft] = useState('')
   const place = thread.scope === 'room' ? '#' + thread.name : '@' + thread.name
@@ -237,7 +262,10 @@ function Composer({ thread, online, expired, error, post }: {
       {tooLong && <p className="form-error" role="alert">Shorten the message to 2,000 bytes.</p>}
       <div className="composer-row">
         <input aria-label="Message" placeholder={expired ? 'Sign out and sign in to reconnect' : 'Message ' + place}
-          autoComplete="off" value={draft} onChange={event => setDraft(event.target.value)} disabled={expired} />
+          autoComplete="off" value={draft} disabled={expired} onChange={event => {
+            setDraft(event.target.value)
+            if (event.target.value.trim()) typing()
+          }} />
         <button className="primary" type="submit" disabled={!online || !draft.trim() || tooLong}>Send <span aria-hidden="true">↗</span></button>
       </div>
     </form>

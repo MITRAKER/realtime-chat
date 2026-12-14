@@ -39,17 +39,47 @@ type Handler struct {
 	authTimeout time.Duration
 	frameRate   rate.Limit
 	frameBurst  int
+	limits      MessageLimiter
+	slots       chan struct{} // one per connection being served; nil: no limit
+}
+
+// HandlerOption changes one of the handler's defaults.
+type HandlerOption func(*Handler)
+
+// WithMessageLimiter makes every account's messages count against l.
+// Without it, only the per-connection frame limit applies.
+func WithMessageLimiter(l MessageLimiter) HandlerOption {
+	return func(h *Handler) { h.limits = l }
+}
+
+// WithMaxConnections caps how many WebSocket connections this server
+// serves at once. When it is full, new ones get 503 Service Unavailable
+// with Retry-After, and the load balancer or browser tries again. Zero or
+// less means no cap.
+func WithMaxConnections(n int) HandlerOption {
+	return func(h *Handler) {
+		h.slots = nil
+		if n > 0 {
+			h.slots = make(chan struct{}, n)
+		}
+	}
 }
 
 // NewHandler returns the WebSocket handler for a hub, message store and
 // token checker.
-func NewHandler(hub *Hub, store Store, tokens *auth.Tokens, findUser func(context.Context, string) (auth.User, error)) *Handler {
-	return &Handler{
+func NewHandler(hub *Hub, store Store, tokens *auth.Tokens,
+	findUser func(context.Context, string) (auth.User, error), opts ...HandlerOption,
+) *Handler {
+	h := &Handler{
 		hub: hub, store: store, tokens: tokens, findUser: findUser,
 		authTimeout: defaultAuthTimeout,
 		frameRate:   defaultFrameRate,
 		frameBurst:  defaultFrameBurst,
 	}
+	for _, opt := range opts {
+		opt(h)
+	}
+	return h
 }
 
 // ServeHTTP upgrades the request to a WebSocket, checks the login token,
@@ -64,6 +94,16 @@ func NewHandler(hub *Hub, store Store, tokens *auth.Tokens, findUser func(contex
 // If no valid token arrives within 5 seconds, the server closes the
 // connection with code 4401.
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if h.slots != nil {
+		select {
+		case h.slots <- struct{}{}:
+			defer func() { <-h.slots }()
+		default:
+			w.Header().Set("Retry-After", "1")
+			http.Error(w, "server is full, try again", http.StatusServiceUnavailable)
+			return
+		}
+	}
 	// Count this connection until it has completely finished, so that
 	// Hub.Wait can wait for its goodbye at shutdown. Counting starts before
 	// the upgrade: after it, the HTTP server no longer tracks the

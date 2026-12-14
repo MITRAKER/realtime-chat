@@ -14,6 +14,28 @@ be the first release, v0.3.0, once its pull request is merged and tagged (see
 that workflow existed: tagging them v0.1.0 and v0.2.0 would only mark them in
 the history, with no release notes, binaries or image.
 
+### Step 5: several servers, presence, typing indicators and rate limits
+
+#### Added
+
+- Several servers can run as one cluster: set `REDIS_URL` (and a different
+  `NODE_ID`) on each. Room messages, "joined"/"left", direct messages and
+  typing indicators reach clients on every server through Redis pub/sub.
+- Presence: `{"type":"presence","room":...}` returns who is online in a room
+  across all servers, and "joined"/"left" messages carry `online`. Servers
+  share snapshots every 5 seconds, a silent server's people go offline after
+  15 seconds, and a server that shuts down says so at once.
+- Typing indicators in rooms and direct conversations, throttled to one per
+  second per connection on the server and shown for 4 seconds in the browser.
+- Rate limits: 30 messages per 10 seconds per account, counted in Redis
+  across servers (in memory for a single server); 20 connections per account
+  per server (close code `4429`); `MAX_CONNECTIONS` WebSockets per server
+  (`503` with `Retry-After`).
+- `/readyz` also checks Redis; `realtime-chat healthcheck` checks a running
+  server, for container health checks.
+- The browser shows who is online and who is typing.
+- CI runs the tests against a real Redis as well as PostgreSQL.
+
 ### Step 3 (v0.3.0): a professional repository
 
 #### Added

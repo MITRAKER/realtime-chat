@@ -4,6 +4,7 @@
 GOLANGCI_LINT_VERSION := v2.15.0
 GOVULNCHECK_VERSION   := v1.9.0
 TEST_DATABASE_URL     ?= postgres://chat:chat@localhost:5432/chat_test?sslmode=disable
+TEST_REDIS_URL        ?= redis://localhost:6379/1
 FUZZTIME              ?= 30s
 
 .PHONY: help run build frontend test test-db cover fmt vet lint jpl vuln tidy check fuzz hooks tools db-up db-down clean
@@ -24,8 +25,8 @@ frontend: ## Install and build the React frontend
 test: ## Run all tests with the race detector (database tests skip without TEST_DATABASE_URL)
 	go test -race -count=1 ./...
 
-test-db: ## Run all tests, including the database ones (needs `make db-up`)
-	TEST_DATABASE_URL='$(TEST_DATABASE_URL)' go test -race -count=1 ./...
+test-db: ## Run all tests against real PostgreSQL and Redis (needs `make db-up`)
+	TEST_DATABASE_URL='$(TEST_DATABASE_URL)' TEST_REDIS_URL='$(TEST_REDIS_URL)' go test -race -count=1 ./...
 
 cover: ## Measure test coverage like CI does (fails below 80%) and open the report
 	TEST_DATABASE_URL='$(TEST_DATABASE_URL)' ./scripts/coverage.sh coverage.out

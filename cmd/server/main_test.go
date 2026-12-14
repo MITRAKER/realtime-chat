@@ -7,10 +7,12 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/alicebob/miniredis/v2"
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
 
@@ -66,6 +68,8 @@ func TestLoadConfigRejectsBadValues(t *testing.T) {
 		{"TOKEN_TTL", "a while"},
 		{"TOKEN_TTL", "-5m"},
 		{"JWT_SECRET", "short"},
+		{"MAX_CONNECTIONS", "lots"},
+		{"MAX_CONNECTIONS", "0"},
 	}
 	for _, c := range cases {
 		_, err := loadConfig(env(map[string]string{c.key: c.value}))
@@ -80,6 +84,8 @@ func TestRunFailsFastOnBadSetup(t *testing.T) {
 		"bad config":         {"TOKEN_TTL": "soon"},
 		"no database there":  {"DATABASE_URL": "postgres://nobody@127.0.0.1:1/chat?connect_timeout=2"},
 		"address not usable": {"ADDR": "127.0.0.1:99999"},
+		"no redis there":     {"REDIS_URL": "redis://127.0.0.1:1"},
+		"bad redis url":      {"REDIS_URL": "http://nope"},
 	}
 	for name, vars := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -276,4 +282,88 @@ func get(ctx context.Context, url string) string {
 		return err.Error()
 	}
 	return string(body)
+}
+
+func TestLoadConfigReadsClusterSettings(t *testing.T) {
+	cfg, err := loadConfig(env(map[string]string{
+		"REDIS_URL": "redis://cache:6379", "NODE_ID": "chat-2", "MAX_CONNECTIONS": "50",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.redisURL != "redis://cache:6379" || cfg.nodeID != "chat-2" || cfg.maxConns != 50 {
+		t.Fatalf("config = %+v", cfg)
+	}
+	if cfg, err = loadConfig(env(nil)); err != nil || cfg.nodeID == "" || cfg.maxConns != defaultMaxConnections {
+		t.Fatalf("defaults = %+v, %v", cfg, err)
+	}
+}
+
+// TestRunInACluster starts the server with Redis (an in-process
+// miniredis) and checks that it is ready and that the container health
+// check finds it.
+func TestRunInACluster(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	mr := miniredis.RunT(t)
+	ready := make(chan string, 1)
+	done := make(chan error, 1)
+	vars := map[string]string{"ADDR": "127.0.0.1:0", "JWT_SECRET": goodSecret, "REDIS_URL": "redis://" + mr.Addr()}
+	go func() { done <- run(ctx, env(vars), func(addr net.Addr) { ready <- addr.String() }) }()
+	var addr string
+	select {
+	case addr = <-ready:
+	case err := <-done:
+		t.Fatalf("run stopped before it was ready: %v", err)
+	case <-time.After(time.Minute):
+		t.Fatal("run never got ready")
+	}
+	if got := get(ctx, "http://"+addr+"/readyz"); got != "ok" {
+		t.Fatalf("/readyz answered %q, want ok", got)
+	}
+	_, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := healthcheck(ctx, env(map[string]string{"ADDR": ":" + port})); err != nil {
+		t.Fatalf("healthcheck: %v", err)
+	}
+	mr.Close() // Redis goes away: the server is alive but not ready
+	if got := get(ctx, "http://"+addr+"/readyz"); got == "ok" {
+		t.Fatal("/readyz said ok without Redis")
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("run returned %v", err)
+	}
+}
+
+func TestHealthcheckFailures(t *testing.T) {
+	if err := healthcheck(t.Context(), env(map[string]string{"ADDR": "no port"})); err == nil {
+		t.Fatal("bad ADDR: want an error")
+	}
+	if err := healthcheck(t.Context(), env(map[string]string{"ADDR": ":1"})); err == nil {
+		t.Fatal("nothing listening: want an error")
+	}
+	srv := httptest.NewServer(http.NotFoundHandler())
+	defer srv.Close()
+	_, port, err := net.SplitHostPort(strings.TrimPrefix(srv.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := healthcheck(t.Context(), env(map[string]string{"ADDR": ":" + port})); err == nil {
+		t.Fatal("404: want an error")
+	}
+}
+
+func TestBothReady(t *testing.T) {
+	fail := func(*http.Request) error { return errors.New("down") }
+	ok := func(*http.Request) error { return nil }
+	r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/readyz", http.NoBody)
+	if bothReady(nil, ok)(r) != nil || bothReady(ok, ok)(r) != nil {
+		t.Fatal("want ready")
+	}
+	if bothReady(fail, ok)(r) == nil || bothReady(ok, fail)(r) == nil {
+		t.Fatal("want not ready")
+	}
 }

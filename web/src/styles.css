@@ -122,7 +122,7 @@ p, h1, h2 { margin: 0; }
 
 .conversation {
   display: grid;
-  grid-template-rows: auto minmax(0, 1fr) auto;
+  grid-template-rows: auto minmax(0, 1fr) auto auto;
   min-width: 0;
   min-height: 0;
 }
@@ -183,3 +183,9 @@ p, h1, h2 { margin: 0; }
   .transcript { min-height: 215px; max-height: 57dvh; }
   .composer { padding-bottom: 13px; }
 }
+
+.presence { display: flex; align-items: center; gap: 7px; margin-top: 4px; color: var(--muted); font-size: .82rem; }
+.presence-dot { width: 7px; height: 7px; border-radius: 50%; background: #25886f; }
+.presence-names { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 46ch; opacity: .85; }
+.presence-names::before { content: "·"; margin-right: 7px; }
+.typing { min-height: 1.5em; margin: 0; padding: 0 clamp(16px, 4vw, 45px); background: #fff; color: var(--muted); font-size: .82rem; font-style: italic; }

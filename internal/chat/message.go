@@ -18,6 +18,8 @@ const (
 	TypeDirectSend    = "direct_send"    // client -> server: post to a username
 	TypeDirectHistory = "direct_history" // both ways: history with a username
 	TypeDirectMessage = "direct_message" // server -> client: private message
+	TypeTyping        = "typing"         // both ways: someone is typing in a room or to you
+	TypePresence      = "presence"       // both ways: ask for / receive who is online in a room
 )
 
 // Inbound is what a client sends us.
@@ -42,4 +44,10 @@ type Outbound struct {
 	Time     time.Time  `json:"time,omitzero"`
 	Messages []Outbound `json:"messages,omitempty"` // only in "history", oldest first
 	More     bool       `json:"more,omitempty"`     // only in "history": older messages exist
+	// Users lists who is online in a room, sorted: only in "presence"
+	// answers.
+	Users []string `json:"users,omitempty"`
+	// Online is true in a "system" or "presence" frame while the user
+	// still has at least one connection in the room, on any server.
+	Online bool `json:"online,omitempty"`
 }
