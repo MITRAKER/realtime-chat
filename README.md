@@ -16,6 +16,9 @@ each piece was built.
 [Watch the walkthrough](docs/realtime-chat-walkthrough.mp4) for a room
 conversation and a live private exchange between two synthetic accounts.
 
+> **Why it's built this way:** [the story behind the build](#the-story-behind-the-build)
+> covers the thinking, the tools I chose and the ones I passed on, and what I learned.
+
 ## Status
 
 | Step | What | Status |
@@ -253,3 +256,89 @@ scripts/               coverage and fuzzing scripts used by CI and make
 docs/                  architecture, coding standards, screenshots
 .github/               CI, CodeQL, release and dependency workflows; templates
 ```
+
+## The story behind the build
+
+### Why I built it
+
+Chat looks simple until you try to run it on more than one server. A message
+sent to server A has to reach someone whose socket lives on server B, a slow
+phone on a bad network must not freeze a whole room, and "who is online" has
+to survive a server crashing mid-sentence. I built this to learn real-time
+systems and concurrency in Go the hard way: by writing every piece myself and
+then load-testing it.
+
+### How I thought about it
+
+I built it in six steps, each a pull request with a chapter in
+[LEARNING.md](LEARNING.md): a single-server WebSocket hub, then accounts and
+PostgreSQL, then the engineering standards, then the React frontend and
+direct messages, then several servers kept in sync through Redis, and finally
+load tests and a Docker Compose deployment.
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) describes the result, including
+what users see when each part fails.
+
+The idea at the center is **one goroutine owns the shared state**. The hub
+holds every map (rooms, accounts, presence) and everyone else sends it
+commands on a channel, so the maps need no locks and the hub never waits for
+anything slow: the database, sockets and Redis are all called from other
+goroutines.
+
+### The tools I chose, and the ones I didn't
+
+| Need | I chose | I passed on | Why |
+|---|---|---|---|
+| Server push | WebSockets (`coder/websocket`) | Polling, long polling | Chat needs the server to push the moment someone types. Polling wastes requests and adds delay; long polling still costs a full HTTP request per message. The library checks the `Origin` header by default, which blocks cross-site WebSocket hijacking |
+| Shared state | A single hub goroutine and channels | A mutex around the maps | One owner means commands are handled in order and the maps need no locks. It is the Go proverb "share memory by communicating" in practice |
+| Login | JWTs signed with a shared secret | Server sessions | Any server can check a token without asking the others, which is what makes adding a fourth server a one-line change. The cost is that a token can't be revoked early, so it has a limited lifetime |
+| Passwords | bcrypt | Fast hashes like SHA-256 | A slow hash makes a leaked database expensive to crack |
+| Storage | PostgreSQL (`pgx`) | | Accounts and every message, the source of truth. A message is saved before it is published, so its ID is the same on every server |
+| History paging | Keyset pagination (`id < $cursor`) | `LIMIT ... OFFSET` | OFFSET gets slower the further back you scroll and shifts pages when new messages arrive. Keyset is as fast on page 10,000 as on page 1 |
+| Between servers | Several identical servers sharing Redis pub/sub | One bigger server (scaling up) | One machine can crash, has to restart for every release, and has finite CPU. Once a socket lives on one server, the servers must tell each other what happened, and pub/sub is exactly that. Redis carries only live events and counters, so a Redis outage loses no saved messages |
+| Load testing | k6 with a custom delivery-latency metric | Counting only connection times | The number that matters is how long a message takes to reach everyone in the room, across servers. Thresholds written before the run turn numbers into a pass or fail that CI can enforce |
+| Frontend | React and TypeScript, built by Vite and embedded in the Go binary | | One binary serves the page, `/api` and `/ws` on the same origin |
+
+### Trade-offs I accepted
+
+- **A slow client is disconnected, not waited for.** When its 64-message
+  buffer is full, it is dropped and its browser reconnects and reloads
+  history. Protecting the many from the one is what Slack and Discord do too.
+- **Every server receives every event.** One Redis channel is simple and
+  enough at this size. The architecture write-up lists the next steps in the
+  order they would be needed: per-room channels, batched inserts, smaller
+  presence snapshots, a Redis replica.
+- **Presence is rebuilt from snapshots every 5 seconds**, so a crashed
+  server's users go offline everywhere within 15 seconds instead of instantly.
+  In return, nothing about presence is stored, so there is nothing to clean up.
+
+### What I learned
+
+- **Review your own code the way an attacker would.** After step 2, I tried to
+  break the server and found classics: connections that never finish sending
+  headers (Slowloris), bcrypt turned into a weapon by login floods, one client
+  flooding a room, and text PostgreSQL can't store. Each one was reproduced with
+  a failing test before it was fixed.
+- **Claim only what you measured.** 300 people chatting for two minutes got
+  218,000 deliveries at a p95 of 11 ms, but everything shared one 4-core
+  machine. That shows no obvious bottleneck at this size; it doesn't say how
+  many users a production cluster can hold, and the README says so.
+- **Percentiles, not averages.** An average of 5 ms can hide one user in a
+  hundred waiting a full second.
+
+### Skills this project shows
+
+**Hard skills:** Go concurrency (goroutines, channels, backpressure, graceful
+shutdown, the race detector), WebSockets, JWT authentication, PostgreSQL with
+migrations and keyset pagination, Redis pub/sub and atomic Lua scripts for
+rate limits, distributed presence, load testing with k6, nginx load balancing
+for WebSockets, hardened containers (distroless, read-only, no capabilities),
+fuzzing, CI/CD with linters, CodeQL and a custom NASA/JPL rule checker
+(`jplcheck`), React and TypeScript.
+
+**Soft skills:** designing for failure first (a table of what users see when
+each piece fails), being honest about what a benchmark proves, writing an
+architecture document someone else can operate from, and breaking a big goal
+into steps that each work on their own.
+
+I built this with Claude Code as a pair programmer. I set the direction, made
+the design calls, reviewed every change and held it to the checks above.
